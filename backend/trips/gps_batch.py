@@ -4,6 +4,8 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from accounts.models import User
+from .audit_report import generate_report
+from .models import Trip
 from .gps_serializers import TripLocationSerializer
 from .gps_services import register_trip_location
 from .gps_views import TripLocationView
@@ -56,6 +58,7 @@ def register_trip_location_batch(*, trip_id, actor_id, points):
                 trip_id=trip_id,
                 actor_id=actor_id,
                 data=point,
+                update_report=False,
             )
         except serializers.ValidationError as error:
             raise serializers.ValidationError(
@@ -67,6 +70,9 @@ def register_trip_location_batch(*, trip_id, actor_id, points):
 
         locations.append(location)
         created_count += int(created)
+
+    if created_count and Trip.objects.filter(pk=trip_id, status=Trip.Status.COMPLETED).exists():
+        generate_report(trip_id, locations[-1].trip.driver, "")
 
     return locations, created_count
 

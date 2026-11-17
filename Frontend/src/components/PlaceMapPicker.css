@@ -1,0 +1,41 @@
+.place-map-picker {
+  min-width: 0;
+}
+
+.place-map-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.place-map-toolbar p {
+  margin: 0;
+  color: #526580;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.place-picker-canvas {
+  width: 100%;
+  height: 380px;
+  overflow: hidden;
+  border: 1px solid #d7e1ed;
+  border-radius: 14px;
+  isolation: isolate;
+}
+
+.place-map-caption {
+  margin: 12px 0;
+  color: #526580;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+  .place-picker-canvas {
+    height: 300px;
+  }
+}

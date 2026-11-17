@@ -3,6 +3,7 @@ from rest_framework.pagination import CursorPagination
 
 from .gps_serializers import TripLocationSerializer
 from .gps_views import TripLocationView
+from .stops import detect_trip_stops
 
 
 class TripTrackPagination(CursorPagination):
@@ -35,6 +36,9 @@ class TripTrackView(TripLocationView):
         response = paginator.get_paginated_response(
             serializer.data
         )
+
+        if "cursor" not in request.query_params:
+            response.data["stops"] = detect_trip_stops(trip)
 
         response["Cache-Control"] = "private, no-store"
 

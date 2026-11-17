@@ -1,6 +1,34 @@
 package com.meloadryan.auditkm
 
 import android.os.Bundle
+import android.content.Context
+import org.json.JSONArray
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.OutputStream
+import java.util.UUID
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import android.content.pm.ApplicationInfo
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -70,14 +98,1050 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AuditKmTheme {
-                LoginScreen()
+                AuditKmMobile()
             }
         }
     }
 }
 
 @Composable
-private fun LoginScreen() {
+private fun AuditKmMobile() {
+    var session by remember { mutableStateOf<DriverSession?>(null) }
+    var showPermissionScreen by rememberSaveable { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    val sessionStore = remember(context) { DriverSessionStore(context.applicationContext) }
+
+    LaunchedEffect(sessionStore) {
+        try {
+            session = withContext(Dispatchers.IO) { sessionStore.restore() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            withContext(Dispatchers.IO) { sessionStore.clear() }
+            error = "A sessão salva não pôde ser recuperada. Entre novamente."
+        } finally {
+            loading = false
+        }
+    }
+
+    val activeSession = session
+    if (activeSession == null) {
+        LoginScreen(
+            loading = loading,
+            error = error,
+            onLogin = { username, password ->
+                if (!loading) {
+                    loading = true
+                    error = ""
+                    scope.launch {
+                        try {
+                            val debug = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+                            check(debug) { "O endereço de teste está disponível na versão debug." }
+                            val loggedIn = withContext(Dispatchers.IO) {
+                                verifyDriverLogin(username, password).also {
+                                    it.sessionStore = sessionStore
+                                    sessionStore.save(it)
+                                }
+                            }
+                            showPermissionScreen = ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.ACCESS_FINE_LOCATION
+                            ) != PackageManager.PERMISSION_GRANTED
+                            session = loggedIn
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            error = failure.message ?: "Não foi possível entrar."
+                        } finally {
+                            loading = false
+                        }
+                    }
+                }
+            }
+        )
+    } else if (showPermissionScreen) {
+        DriverPermissionScreen(onContinue = { showPermissionScreen = false })
+    } else {
+        DriverTripsScreen(activeSession) { notice ->
+            error = notice
+            session = null
+        }
+    }
+}
+
+
+@Composable
+private fun DriverPermissionScreen(onContinue: () -> Unit) {
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { onContinue() }
+
+    Column(
+        modifier = Modifier.fillMaxSize()
+            .background(PageBackground)
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text("Localização durante a viagem", fontSize = 27.sp, color = Navy, fontWeight = FontWeight.Bold)
+        Text("O AuditKM usa a localização para registrar o percurso durante a coleta de uma viagem ativa.")
+        Text("A coleta pode continuar com a tela bloqueada. A gestão da frota usa os registros para conferir o percurso e a quilometragem.")
+        Button(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Navy),
+            onClick = {
+                launcher.launch(arrayOf(
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                ))
+            }
+        ) { Text("Permitir localização") }
+        TextButton(
+            onClick = onContinue,
+            colors = ButtonDefaults.textButtonColors(contentColor = Navy)
+        ) { Text("Agora não") }
+    }
+}
+
+internal class DriverSession(
+    val username: String,
+    var accessToken: String,
+    var refreshToken: String,
+    var sessionStore: DriverSessionStore? = null
+) {
+    var closed = false
+}
+
+private class ApiFailure(val status: Int, message: String) : IllegalStateException(message)
+
+private data class MobileTrip(
+    val id: Int,
+    val origin: String,
+    val destination: String,
+    val plate: String,
+    val status: String,
+    val notes: String,
+    val startKm: Long?,
+    val endKm: Long?
+)
+
+private data class MobileTripPage(
+    val trips: List<MobileTrip>,
+    val hasNext: Boolean
+)
+
+private fun DriverSession.authenticatedRequest(
+    path: String,
+    body: (() -> JSONObject)? = null
+): JSONObject {
+    try {
+        return requestJson(path, credentials = body?.invoke(), accessToken = accessToken)
+    } catch (failure: ApiFailure) {
+        if (failure.status != 401) throw failure
+    }
+
+    renewTokens()
+
+    return requestJson(path, credentials = body?.invoke(), accessToken = accessToken)
+}
+
+private fun DriverSession.renewTokens() {
+    val renewed = requestJson(
+        "/api/auth/refresh/",
+        credentials = JSONObject().put("refresh", refreshToken)
+    )
+    accessToken = renewed.getString("access")
+    refreshToken = renewed.getString("refresh")
+    sessionStore?.save(this)
+}
+
+private fun DriverSession.loadTrips(page: Int): MobileTripPage {
+    val response = authenticatedRequest("/api/trips/?page=$page")
+    val rows = response.getJSONArray("results")
+    val trips = List(rows.length()) { index -> rows.getJSONObject(index).toMobileTrip() }
+    return MobileTripPage(trips, !response.isNull("next"))
+}
+
+private fun JSONObject.toMobileTrip() = MobileTrip(
+    id = getInt("id"),
+    origin = getString("origin"),
+    destination = getString("destination"),
+    plate = getString("vehicle_plate"),
+    status = getString("status"),
+    notes = optString("notes"),
+    startKm = if (isNull("start_km")) null else getLong("start_km"),
+    endKm = if (isNull("end_km")) null else getLong("end_km")
+)
+
+private data class StartVehicle(val id: Int, val label: String, val currentKm: Long)
+
+private fun DriverSession.loadStartVehicles(tripId: Int): List<StartVehicle> {
+    val rows = authenticatedRequest("/api/trips/$tripId/start-vehicles/").getJSONArray("results")
+    return List(rows.length()) { index ->
+        val row = rows.getJSONObject(index)
+        StartVehicle(
+            id = row.getInt("id"),
+            label = "${row.getString("plate")} · ${row.getString("brand")} ${row.getString("model")}",
+            currentKm = row.getLong("current_km")
+        )
+    }
+}
+
+private fun MobileTrip.statusLabel(): String = when (status) {
+    "PLANNED" -> "Planejada"
+    "IN_PROGRESS" -> "Em andamento"
+    "COMPLETED" -> "Finalizada"
+    "CANCELLED" -> "Cancelada"
+    else -> "Estado indisponível"
+}
+
+@Composable
+private fun OdometerAction(
+    session: DriverSession,
+    trip: MobileTrip,
+    onBusy: (Boolean) -> Unit,
+    onSaved: (MobileTrip) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val starting = trip.status == "PLANNED"
+    val action = if (starting) "Iniciar viagem" else "Finalizar viagem"
+    var kilometers by rememberSaveable(trip.id) { mutableStateOf("") }
+    var photoPath by rememberSaveable(trip.id) { mutableStateOf<String?>(null) }
+    var captured by rememberSaveable(trip.id) { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var vehicleId by rememberSaveable(trip.id) { mutableStateOf<Int?>(null) }
+    var vehicleList by remember { mutableStateOf<List<StartVehicle>?>(null) }
+    var vehicleError by remember { mutableStateOf("") }
+    var vehiclesExpanded by remember { mutableStateOf(false) }
+    var vehicleRevision by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(trip.id, starting, vehicleRevision) {
+        if (starting) {
+            vehicleError = ""
+            vehicleList = null
+            try {
+                vehicleList = withContext(Dispatchers.IO) {
+                    synchronized(session) { session.loadStartVehicles(trip.id) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                vehicleError = failure.message ?: "Não foi possível carregar os veículos."
+            }
+        }
+    }
+    val selectedVehicle = vehicleList?.find { it.id == vehicleId }
+
+    val camera = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = photoPath?.let(::File)
+        captured = success && file != null && file.isFile && file.length() > 0
+        if (!captured) {
+            file?.delete()
+            photoPath = null
+            error = "A foto não foi registrada. Tente novamente."
+        }
+    }
+
+    HorizontalDivider()
+    TripRouteCard(trip)
+    if (starting) {
+        Text("Veículo da viagem", color = Navy, fontWeight = FontWeight.SemiBold)
+        when {
+            vehicleError.isNotEmpty() -> {
+                Text(vehicleError, color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = { vehicleRevision += 1 }) { Text("Tentar novamente") }
+            }
+            vehicleList == null -> Text("Carregando veículos…", color = SecondaryText)
+            vehicleList.orEmpty().isEmpty() -> Text("Nenhum veículo ativo e disponível.", color = SecondaryText)
+            else -> Box {
+                OutlinedButton(
+                    onClick = { vehiclesExpanded = true },
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy)
+                ) { Text(selectedVehicle?.label ?: "Escolher veículo") }
+                DropdownMenu(expanded = vehiclesExpanded, onDismissRequest = { vehiclesExpanded = false }) {
+                    vehicleList.orEmpty().forEach { vehicle ->
+                        DropdownMenuItem(
+                            text = { Text(vehicle.label) },
+                            onClick = {
+                                vehicleId = vehicle.id
+                                vehiclesExpanded = false
+                                error = ""
+                            }
+                        )
+                    }
+                }
+            }
+        }
+        selectedVehicle?.let {
+            Text("Último hodômetro: ${formatKilometers(it.currentKm)}", color = SecondaryText)
+        }
+    }
+    Text(
+        if (starting) "Foto do hodômetro" else "Foto final do hodômetro",
+        color = MainText,
+        fontWeight = FontWeight.SemiBold
+    )
+
+    OutlinedButton(
+        enabled = !saving,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy),
+        onClick = {
+            error = ""
+            try {
+                val directory = File(context.cacheDir, "odometer")
+                directory.mkdirs()
+                photoPath?.let(::File)?.delete()
+                captured = false
+
+                val file = File.createTempFile("odometer-", ".jpg", directory)
+                photoPath = file.absolutePath
+
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.odometer",
+                    file
+                )
+                camera.launch(uri)
+            } catch (_: Exception) {
+                photoPath?.let(::File)?.delete()
+                photoPath = null
+                error = "Não foi possível abrir a câmera."
+            }
+        }
+    ) { Text(if (captured) "Refazer foto" else "Fotografar hodômetro") }
+
+    Text(
+        if (captured) "Foto capturada." else "Enquadre o painel e deixe os números legíveis.",
+        color = if (captured) DarkTeal else SecondaryText
+    )
+    OutlinedTextField(
+        value = kilometers,
+        onValueChange = { kilometers = it.filter { char -> char in '0'..'9' } },
+        label = { Text(if (starting) "Quilometragem atual" else "Quilometragem final") },
+        suffix = { Text("km") },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        enabled = !saving,
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+    if (!starting) {
+        trip.startKm?.let { Text("Hodômetro inicial: ${formatKilometers(it)}", color = SecondaryText) }
+    }
+    if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+
+    Button(
+        enabled = !saving && captured && kilometers.isNotEmpty() &&
+            (!starting || selectedVehicle != null),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Navy),
+        onClick = {
+            val km = kilometers.toLongOrNull()
+            val file = photoPath?.let(::File)
+
+            when {
+                km == null -> error = "Informe uma quilometragem válida."
+                starting && selectedVehicle != null && km < selectedVehicle.currentKm ->
+                    error = "A quilometragem inicial deve ser igual ou maior que a do veículo."
+                !starting && trip.startKm != null && km < trip.startKm ->
+                    error = "O hodômetro final deve ser igual ou maior que o inicial."
+                file == null || !file.isFile || file.length() == 0L ->
+                    error = "Fotografe o hodômetro novamente."
+                file.length() > 10L * 1024 * 1024 ->
+                    error = "A foto excede 10 MB. Capture outra foto."
+                else -> {
+                    saving = true
+                    onBusy(true)
+                    error = ""
+
+                    scope.launch {
+                        try {
+                            val updatedTrip = withContext(Dispatchers.IO) {
+                                synchronized(session) {
+                                    session.submitOdometer(trip.id, starting, km, file, selectedVehicle?.id)
+                                }
+                            }
+                            file.delete()
+                            onSaved(updatedTrip)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            error = failure.message ?: "Não foi possível salvar a viagem."
+                        } finally {
+                            saving = false
+                            onBusy(false)
+                        }
+                    }
+                }
+            }
+        }
+    ) { Text(if (saving) "Enviando…" else action) }
+}
+
+private fun formatKilometers(value: Long): String {
+    val formatter = java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("pt-BR"))
+    return "${formatter.format(value)} km"
+}
+
+@Composable
+private fun TripRouteCard(trip: MobileTrip) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Navy, contentColor = Color.White),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("${trip.origin} → ${trip.destination}", fontWeight = FontWeight.Bold)
+            Text("Veículo ${trip.plate}")
+        }
+    }
+}
+
+private fun DriverSession.submitOdometer(
+    tripId: Int,
+    starting: Boolean,
+    kilometers: Long,
+    photo: File,
+    vehicleId: Int?
+): MobileTrip {
+    val action = if (starting) "start" else "finish"
+    val prefix = if (starting) "start" else "end"
+    val path = "/api/trips/$tripId/$action/"
+    val boundary = "AuditKm-${UUID.randomUUID()}"
+
+    fun send(): JSONObject {
+        return requestJson(
+            path,
+            accessToken = accessToken,
+            contentType = "multipart/form-data; boundary=$boundary",
+            writeBody = { stream ->
+                if (starting && vehicleId != null) {
+                    stream.write(
+                        ("--$boundary\r\n" +
+                            "Content-Disposition: form-data; name=\"vehicle_id\"\r\n\r\n" +
+                            "$vehicleId\r\n").toByteArray(Charsets.UTF_8)
+                    )
+                }
+                stream.write(
+                    ("--$boundary\r\n" +
+                        "Content-Disposition: form-data; name=\"${prefix}_km\"\r\n\r\n" +
+                        "$kilometers\r\n" +
+                        "--$boundary\r\n" +
+                        "Content-Disposition: form-data; name=\"${prefix}_odometer_photo\"; filename=\"odometer.jpg\"\r\n" +
+                        "Content-Type: image/jpeg\r\n\r\n").toByteArray(Charsets.UTF_8)
+                )
+                photo.inputStream().use { it.copyTo(stream) }
+                stream.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
+            }
+        )
+    }
+
+    val result = try {
+        send()
+    } catch (failure: ApiFailure) {
+        if (failure.status != 401) throw failure
+        renewTokens()
+        send()
+    }
+    return result.toMobileTrip()
+}
+
+
+
+@Composable
+private fun TrackingControls(session: DriverSession, tripId: Int) {
+    val context = LocalContext.current
+    val tracking = TripLocationService.state.value
+    var error by remember { mutableStateOf("") }
+    var askedForNotifications by rememberSaveable { mutableStateOf(false) }
+    var showLocationExplanation by rememberSaveable(tripId) { mutableStateOf(false) }
+
+    val permissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        error = if (
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            "Localização autorizada. Toque novamente em Iniciar coleta."
+        } else {
+            "Autorize a localização precisa nas permissões do AuditKm."
+        }
+    }
+
+    if (showLocationExplanation) {
+        AlertDialog(
+            onDismissRequest = { showLocationExplanation = false },
+            title = { Text("Localização durante a viagem", color = Navy) },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("O AuditKM registra o percurso quando você inicia a coleta em uma viagem ativa.")
+                    Text("A coleta pode continuar com a tela bloqueada. Autorize notificações para acompanhar o aviso de coleta.")
+                    Text("A gestão da frota usa o percurso para conferir a viagem e a quilometragem.")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showLocationExplanation = false
+                    permissions.launch(arrayOf(
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    ))
+                }, colors = ButtonDefaults.textButtonColors(contentColor = Navy)) {
+                    Text("Permitir localização")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showLocationExplanation = false },
+                    colors = ButtonDefaults.textButtonColors(contentColor = Navy)
+                ) { Text("Agora não") }
+            }
+        )
+    }
+    HorizontalDivider()
+    Text("Coleta GPS", color = Navy, fontWeight = FontWeight.Bold)
+
+    when {
+        tracking.tripId == tripId -> {
+            Text("Coleta ativa · ${tracking.count} pontos salvos no celular", color = DarkTeal)
+            Text("Pontos confirmados pela API nesta coleta: ${tracking.confirmedCount}")
+            if (tracking.syncError.isNotEmpty()) {
+                Text(tracking.syncError, color = SecondaryText)
+            }
+            if (tracking.count == 0) {
+                Text("Aguardando a primeira posição do Android…", color = SecondaryText)
+            } else {
+                val source = when (tracking.provider) {
+                    "gps" -> "GPS"
+                    "network" -> "Rede"
+                    else -> "Android"
+                }
+                val accuracy = tracking.accuracyMeters?.let {
+                    String.format(java.util.Locale("pt", "BR"), "%.0f m", it)
+                } ?: "não informada"
+                Text("Fonte: $source · Precisão: $accuracy", color = SecondaryText)
+            }
+            tracking.lastRecordedAt?.let { instant ->
+                val localTime = instant.atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+                Text("Último ponto: $localTime", color = SecondaryText)
+            }
+            OutlinedButton(onClick = {
+                context.stopService(Intent(context, TripLocationService::class.java))
+            }) { Text("Parar coleta", color = Navy) }
+        }
+        tracking.tripId != null -> Text("Há coleta ativa em outra viagem.")
+        else -> {
+            if (tracking.count > 0) Text("Última coleta: ${tracking.count} pontos salvos no celular.")
+            Button(
+                onClick = {
+                    error = ""
+                    val required = mutableListOf<String>()
+                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        showLocationExplanation = true
+                        return@Button
+                    }
+                    if (Build.VERSION.SDK_INT >= 33 && !askedForNotifications &&
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        askedForNotifications = true
+                        required.add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    if (required.isNotEmpty()) {
+                        permissions.launch(required.toTypedArray())
+                    } else {
+                        try {
+                            TripLocationService.pendingSession = session
+                            ContextCompat.startForegroundService(
+                                context,
+                                Intent(context, TripLocationService::class.java)
+                                    .putExtra(TripLocationService.EXTRA_TRIP_ID, tripId)
+                            )
+                        } catch (_: Exception) {
+                            TripLocationService.pendingSession = null
+                            error = "Não foi possível iniciar a coleta GPS."
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Navy)
+            ) { Text("Iniciar coleta") }
+        }
+    }
+
+    Text("O app envia os pontos durante a coleta e guarda os que aguardam confirmação.", color = SecondaryText)
+    if (error.isNotEmpty()) Text(error, color = SecondaryText)
+    if (tracking.error.isNotEmpty()) Text(tracking.error, color = MaterialTheme.colorScheme.error)
+}
+
+
+
+@Composable
+private fun TripPointSync(
+    session: DriverSession,
+    tripId: Int,
+    onBusy: (Boolean) -> Unit
+) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var sending by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+
+    OutlinedButton(
+        enabled = !sending,
+        onClick = {
+            if (sending) return@OutlinedButton
+            sending = true
+            onBusy(true)
+            message = ""
+            error = ""
+
+            scope.launch {
+                try {
+                    val count = withContext(Dispatchers.IO) {
+                        session.syncTripPoints(context, tripId)
+                    }
+                    message = if (count == 0) {
+                        "Nenhum ponto pendente neste celular."
+                    } else {
+                        "$count pontos confirmados pela API. Atualize o percurso no painel web."
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = "${failure.message ?: "Falha ao sincronizar."} Os pontos sem confirmação continuam no celular."
+                } finally {
+                    sending = false
+                    onBusy(false)
+                }
+            }
+        }
+    ) {
+        Text(if (sending) "Enviando pontos…" else "Enviar pontos salvos", color = Navy)
+    }
+
+    if (message.isNotEmpty()) Text(message, color = DarkTeal)
+    if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+}
+
+internal fun DriverSession.syncTripPoints(
+    context: Context,
+    tripId: Int,
+    maxBatches: Int = Int.MAX_VALUE
+): Int = synchronized(this) {
+    if (closed) return@synchronized 0
+    var confirmed = 0
+
+    repeat(maxBatches) {
+        val points = TripPointQueue.batch(context, tripId)
+        if (points.isEmpty()) return@synchronized confirmed
+
+        val ids = points.map { it.getString("point_id") }.toSet()
+        check(ids.size == points.size) { "A fila contém pontos repetidos." }
+
+        val payload = JSONObject().put("points", JSONArray(points))
+        val response = authenticatedRequest("/api/trips/$tripId/locations/batch/") { payload }
+        val results = response.getJSONArray("results")
+        val acknowledged = List(results.length()) { index ->
+            results.getJSONObject(index).getString("point_id")
+        }.toSet()
+
+        check(response.getInt("received") == points.size &&
+            results.length() == points.size && acknowledged == ids) {
+            "O servidor retornou uma confirmação incompleta."
+        }
+
+        TripPointQueue.acknowledge(context, tripId, ids)
+        confirmed += points.size
+    }
+    confirmed
+}
+
+@Composable
+private fun DriverTripsScreen(
+    session: DriverSession,
+    onLogout: (String) -> Unit
+) {
+    var page by remember { mutableIntStateOf(1) }
+    var revision by remember { mutableIntStateOf(0) }
+    var result by remember { mutableStateOf<MobileTripPage?>(null) }
+    var selected by remember { mutableStateOf<MobileTrip?>(null) }
+    var openingFinishForm by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var syncingPoints by remember { mutableStateOf(false) }
+    var savingOdometer by remember { mutableStateOf(false) }
+    var signingOut by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+
+    val applicationContext = LocalContext.current.applicationContext
+
+    LaunchedEffect(session) {
+        while (true) {
+            if (TripLocationService.state.value.tripId == null && !signingOut) {
+                withContext(Dispatchers.IO) {
+                    for (tripId in TripPointQueue.pendingTripIds(applicationContext)) {
+                        try {
+                            session.syncTripPoints(applicationContext, tripId, maxBatches = 1)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            continue
+                        }
+                    }
+                }
+            }
+            delay(30_000L)
+        }
+    }
+
+    LaunchedEffect(page, revision) {
+        try {
+            result = withContext(Dispatchers.IO) { synchronized(session) { session.loadTrips(page) } }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            error = failure.message ?: "Não foi possível carregar as viagens."
+        } finally {
+            loading = false
+        }
+    }
+
+    fun refresh(nextPage: Int) {
+        loading = true
+        error = ""
+        result = null
+        page = nextPage
+        revision += 1
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(PageBackground)
+            .safeDrawingPadding()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            when (selected?.status) {
+                null -> "Minhas viagens"
+                "PLANNED" -> "Iniciar viagem"
+                "IN_PROGRESS" -> if (openingFinishForm) "Finalizar viagem" else "Viagem em andamento"
+                "COMPLETED" -> "Viagem concluída"
+                else -> "Detalhes da viagem"
+            },
+            color = Navy,
+            fontSize = 27.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(session.username, color = SecondaryText)
+
+        val trip = selected
+        if (trip != null) {
+            OutlinedButton(
+                enabled = !savingOdometer && !syncingPoints,
+                onClick = {
+                    if (openingFinishForm) openingFinishForm = false else selected = null
+                },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy)
+            ) { Text(if (openingFinishForm) "Voltar à viagem" else "Voltar às minhas viagens") }
+
+            Column(
+                modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (openingFinishForm && TripLocationService.state.value.tripId != null) {
+                    Text("Encerrando a coleta…", color = SecondaryText)
+                } else if (trip.status == "PLANNED" || openingFinishForm) {
+                    key(trip.id, trip.status) {
+                        OdometerAction(
+                            session = session,
+                            trip = trip,
+                            onBusy = { savingOdometer = it },
+                            onSaved = { updatedTrip ->
+                                selected = updatedTrip
+                                openingFinishForm = false
+                                refresh(page)
+                            }
+                        )
+                    }
+                } else {
+                    Text("Viagem #${trip.id}", fontWeight = FontWeight.Bold)
+                    Text(trip.statusLabel(), color = DarkTeal)
+                    TripRouteCard(trip)
+                    if (trip.status == "COMPLETED") {
+                        val start = trip.startKm
+                        val end = trip.endKm
+                        if (start != null && end != null && end >= start) {
+                            Text(formatKilometers(end - start), color = Navy, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                            Text("Distância pelo hodômetro", color = SecondaryText)
+                        }
+                    }
+                    Text("Hodômetro inicial: ${trip.startKm?.let { "$it km" } ?: "Não informado"}")
+                    Text("Hodômetro final: ${trip.endKm?.let { "$it km" } ?: "Não informado"}")
+                    if (trip.notes.isNotBlank()) Text("Observações: ${trip.notes}")
+                    if (trip.status == "IN_PROGRESS" && !savingOdometer && !syncingPoints) {
+                        TrackingControls(session, trip.id)
+                    }
+                    if (
+                        (trip.status == "IN_PROGRESS" || trip.status == "COMPLETED") &&
+                        TripLocationService.state.value.tripId == null &&
+                        !savingOdometer
+                    ) {
+                        key(trip.id) {
+                            TripPointSync(session, trip.id, onBusy = { syncingPoints = it })
+                        }
+                    }
+
+                    if (trip.status == "IN_PROGRESS") {
+                        Button(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                            enabled = !syncingPoints && !savingOdometer &&
+                                (TripLocationService.state.value.tripId == null ||
+                                    TripLocationService.state.value.tripId == trip.id),
+                            colors = ButtonDefaults.buttonColors(containerColor = Navy),
+                            onClick = {
+                                if (TripLocationService.state.value.tripId == trip.id) {
+                                    applicationContext.stopService(Intent(applicationContext, TripLocationService::class.java))
+                                }
+                                openingFinishForm = true
+                            }
+                        ) { Text("Finalizar viagem") }
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                OutlinedButton(
+                    enabled = !loading && !signingOut,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy),
+                    onClick = { refresh(page) }
+                ) { Text("Atualizar") }
+
+                TextButton(
+                    enabled = !loading && !signingOut,
+                    onClick = {
+                        if (TripLocationService.state.value.tripId != null) {
+                            error = "Abra a viagem em andamento e pare a coleta antes de sair."
+                            return@TextButton
+                        }
+                        signingOut = true
+                        scope.launch {
+                            var notice = ""
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    synchronized(session) {
+                                        try {
+                                            session.authenticatedRequest("/api/auth/logout/") {
+                                                JSONObject().put("refresh", session.refreshToken)
+                                            }
+                                        } finally {
+                                            session.closed = true
+                                            session.sessionStore?.clear()
+                                        }
+                                    }
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                notice = "Sessão encerrada no app. O servidor não confirmou a saída."
+                            }
+                            onLogout(notice)
+                        }
+                    }
+                ) { Text(if (signingOut) "Saindo…" else "Sair") }
+            }
+
+            if (loading) CircularProgressIndicator()
+            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            if (result?.trips?.isEmpty() == true) Text("Nenhuma viagem nesta página.")
+
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val groups = result?.trips.orEmpty().groupBy { it.status }
+                val statuses = listOf("IN_PROGRESS", "PLANNED", "COMPLETED")
+                (statuses + groups.keys.filterNot { it in statuses }).forEach { status ->
+                    val trips = groups[status].orEmpty()
+                    if (trips.isNotEmpty()) {
+                        item(key = "status-$status") {
+                            Text(
+                                text = trips.first().statusLabel(),
+                                color = Navy,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        items(trips, key = { it.id }) { trip ->
+                            val active = status == "IN_PROGRESS"
+                            Card(
+                                onClick = { selected = trip },
+                                enabled = !signingOut,
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (active) Navy else Color.White,
+                                    contentColor = if (active) Color.White else MainText
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text("Viagem #${trip.id}", color = if (active) Teal else DarkTeal)
+                                    Text("${trip.origin} → ${trip.destination}", fontWeight = FontWeight.Bold)
+                                    Text(trip.plate, color = if (active) Color.White else SecondaryText)
+                                    if (active) Text("Continuar viagem", fontWeight = FontWeight.SemiBold)
+                                    if (status == "PLANNED") Text("Iniciar viagem", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    enabled = page > 1 && !loading && !signingOut,
+                    onClick = { refresh(page - 1) }
+                ) { Text("Anterior") }
+
+                Text("Página $page")
+
+                TextButton(
+                    enabled = result?.hasNext == true && !loading && !signingOut,
+                    onClick = { refresh(page + 1) }
+                ) { Text("Próxima") }
+            }
+        }
+    }
+}
+
+
+private fun verifyDriverLogin(username: String, password: String): DriverSession {
+    val credentials = JSONObject()
+        .put("username", username)
+        .put("password", password)
+
+    val tokens = requestJson("/api/auth/login/", credentials = credentials)
+    val profile = requestJson("/api/auth/me/", accessToken = tokens.getString("access"))
+
+    check(profile.getString("role") == "DRIVER") {
+        "Entre com uma conta de motorista."
+    }
+
+    return DriverSession(
+        username = profile.getString("username"),
+        accessToken = tokens.getString("access"),
+        refreshToken = tokens.getString("refresh")
+    )
+}
+
+private fun requestJson(
+    path: String,
+    credentials: JSONObject? = null,
+    accessToken: String? = null,
+    contentType: String? = null,
+    writeBody: ((OutputStream) -> Unit)? = null
+): JSONObject {
+    val connection = URI("http://127.0.0.1:8000$path")
+        .toURL()
+        .openConnection() as HttpURLConnection
+
+    try {
+        connection.connectTimeout = 10000
+        connection.readTimeout = 10000
+        connection.instanceFollowRedirects = false
+        connection.setRequestProperty("Accept", "application/json")
+
+        if (accessToken != null) {
+            connection.setRequestProperty("Authorization", "Bearer $accessToken")
+        }
+
+        if (credentials != null) {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.outputStream.use { stream ->
+                stream.write(credentials.toString().toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        if (writeBody != null) {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", requireNotNull(contentType))
+            connection.outputStream.use(writeBody)
+        }
+
+        val status = connection.responseCode
+        if (status !in 200..299) {
+            val message = when (status) {
+                401 -> "Usuário ou senha inválidos, ou sessão expirada."
+                403 -> "Sua conta não tem permissão para entrar."
+                else -> "A API respondeu com erro HTTP $status."
+            }
+            val detail = connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use {
+                it.readText()
+            }
+            val apiMessage = detail?.let {
+                runCatching {
+                    val data = JSONObject(it)
+                    data.optString("detail").ifBlank {
+                        data.keys().asSequence().joinToString(" ") { field ->
+                            data.optJSONArray(field)?.optString(0).orEmpty()
+                        }.trim()
+                    }
+                }.getOrNull()
+            }
+            throw ApiFailure(status, apiMessage?.takeIf { it.isNotBlank() } ?: message)
+        }
+
+        if (status == 204) return JSONObject()
+
+        return connection.inputStream.bufferedReader(Charsets.UTF_8).use {
+            JSONObject(it.readText())
+        }
+    } catch (failure: IOException) {
+        throw IllegalStateException(
+            "Não foi possível conectar à API. Confira o Django e o adb reverse.",
+            failure
+        )
+    } finally {
+        connection.disconnect()
+    }
+}
+
+
+@Composable
+private fun LoginScreen(
+    loading: Boolean = false,
+    error: String = "",
+    onLogin: (String, String) -> Unit = { _, _ -> }
+) {
     var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -324,9 +1388,17 @@ private fun LoginScreen() {
 
                     Spacer(modifier = Modifier.height(20.dp))
 
+                    if (error.isNotEmpty()) {
+                        Text(error, color = MaterialTheme.colorScheme.error)
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
+
                     Button(
-                        onClick = {},
-                        enabled = false,
+                        onClick = {
+                            focusManager.clearFocus()
+                            onLogin(username.trim(), password)
+                        },
+                        enabled = !loading && username.isNotBlank() && password.isNotEmpty(),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp),
@@ -337,7 +1409,7 @@ private fun LoginScreen() {
                         )
                     ) {
                         Text(
-                            text = "Entrar",
+                            text = if (loading) "Entrando…" else "Entrar",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold
                         )
@@ -351,29 +1423,6 @@ private fun LoginScreen() {
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    OutlinedButton(
-                        onClick = {},
-                        enabled = false,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = BorderColor
-                        ),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            disabledContentColor = Navy
-                        )
-                    ) {
-                        Text(
-                            text = "Entrar com biometria",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
                 }
             }
 

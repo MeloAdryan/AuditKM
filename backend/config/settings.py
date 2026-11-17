@@ -20,6 +20,7 @@ INSTALLED_APPS = [
     "accounts.apps.AccountsConfig", "core.apps.CoreConfig",
     "vehicles.apps.VehiclesConfig",
     "trips.apps.TripsConfig",
+    "places.apps.PlacesConfig",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware", "django.contrib.sessions.middleware.SessionMiddleware",

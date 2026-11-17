@@ -5,6 +5,7 @@ from django.test import SimpleTestCase
 from django.urls import reverse
 from PIL import Image
 from rest_framework.test import APITestCase
+from places.models import Place
 
 from accounts.models import User
 from vehicles.models import Vehicle
@@ -67,6 +68,110 @@ class TripAPITests(APITestCase):
             "destination": "Fazenda C",
             "notes": "Planejamento de teste",
         }
+        
+    def make_planning_place(self, name, *, is_active=True):
+        return Place.objects.create(
+            name=name,
+            latitude="-9.9740000",
+            longitude="-67.8100000",
+            radius_m=100,
+            is_active=is_active,
+        )
+
+    def test_manager_can_plan_with_registered_places(self):
+        origin = self.make_planning_place("Empresa cadastrada")
+        destination = self.make_planning_place("Fazenda cadastrada")
+        self.client.force_authenticate(user=self.manager)
+
+        response = self.client.post(
+            self.list_url,
+            {
+                "driver": self.driver.pk,
+                "vehicle": self.vehicle.pk,
+                "origin_place": origin.pk,
+                "destination_place": destination.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["origin_place"], origin.pk)
+        self.assertEqual(response.data["destination_place"], destination.pk)
+        self.assertEqual(response.data["origin"], origin.name)
+        self.assertEqual(response.data["destination"], destination.name)
+        self.assertEqual(response.data["status"], Trip.Status.PLANNED)
+
+        trip = Trip.objects.get(pk=response.data["id"])
+        self.assertEqual(trip.origin_place_id, origin.pk)
+        self.assertEqual(trip.destination_place_id, destination.pk)
+
+        expected_destination = {
+            "latitude": str(destination.latitude),
+            "longitude": str(destination.longitude),
+            "radius_m": 100,
+        }
+
+        self.assertEqual(
+            response.data["place_snapshot"]["destination"],
+            expected_destination,
+        )
+
+        destination.radius_m = 250
+        destination.save(update_fields=["radius_m"])
+
+        detail = self.client.get(
+            reverse("trip-detail", kwargs={"pk": trip.pk}),
+        )
+
+        self.assertEqual(detail.status_code, 200, detail.data)
+        self.assertEqual(
+            detail.data["place_snapshot"]["destination"],
+            expected_destination,
+        )
+
+    def test_planning_requires_both_place_links(self):
+        place = self.make_planning_place("Local cadastrado")
+        self.client.force_authenticate(user=self.manager)
+        initial_count = Trip.objects.count()
+
+        for sent_field, missing_field in (
+            ("origin_place", "destination_place"),
+            ("destination_place", "origin_place"),
+        ):
+            with self.subTest(sent_field=sent_field):
+                response = self.client.post(
+                    self.list_url,
+                    {**self.payload, sent_field: place.pk},
+                    format="json",
+                )
+
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(missing_field, response.data)
+                self.assertEqual(Trip.objects.count(), initial_count)
+
+    def test_planning_rejects_inactive_destination(self):
+        origin = self.make_planning_place("Empresa cadastrada")
+        destination = self.make_planning_place(
+            "Fazenda desativada",
+            is_active=False,
+        )
+        self.client.force_authenticate(user=self.manager)
+        initial_count = Trip.objects.count()
+
+        response = self.client.post(
+            self.list_url,
+            {
+                "driver": self.driver.pk,
+                "vehicle": self.vehicle.pk,
+                "origin_place": origin.pk,
+                "destination_place": destination.pk,
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("destination_place", response.data)
+        self.assertEqual(Trip.objects.count(), initial_count)    
 
     def test_anonymous_user_cannot_list(self):
         response = self.client.get(self.list_url)

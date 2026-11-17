@@ -42,6 +42,29 @@ class Trip(models.Model):
         "Destino",
         max_length=255,
     )
+    
+    origin_place = models.ForeignKey(
+        "places.Place",
+        on_delete=models.PROTECT,
+        related_name="departing_trips",
+        null=True,
+        blank=True,
+    )
+
+    destination_place = models.ForeignKey(
+        "places.Place",
+        on_delete=models.PROTECT,
+        related_name="arriving_trips",
+        null=True,
+        blank=True,
+    )
+    
+    place_snapshot = models.JSONField(
+        "Referência geográfica do planejamento",
+        null=True,
+        blank=True,
+        editable=False,
+    )
 
     status = models.CharField(
         "Situação",
@@ -254,3 +277,42 @@ class TripLocation(models.Model):
 
     def __str__(self):
         return f"Viagem {self.trip_id} - {self.recorded_at}"
+class RouteReference(models.Model):
+    source_trip = models.OneToOneField(
+        Trip, on_delete=models.PROTECT, related_name="approved_route",
+    )
+    origin_place = models.ForeignKey(
+        "places.Place", on_delete=models.PROTECT, related_name="+",
+    )
+    destination_place = models.ForeignKey(
+        "places.Place", on_delete=models.PROTECT, related_name="+",
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+",
+    )
+    approved_at = models.DateTimeField(auto_now_add=True)
+    place_snapshot = models.JSONField()
+    points = models.JSONField()
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["origin_place", "destination_place", "-id"],
+                name="trips_ref_pair_idx",
+            ),
+        ]
+
+
+class TripAuditReport(models.Model):
+    trip = models.ForeignKey(Trip, on_delete=models.PROTECT, related_name="audit_reports")
+    version = models.PositiveIntegerField()
+    generated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    generated_at = models.DateTimeField(auto_now_add=True)
+    justification = models.CharField(max_length=2000, blank=True)
+    snapshot = models.JSONField()
+
+    class Meta:
+        ordering = ["-version"]
+        constraints = [
+            models.UniqueConstraint(fields=["trip", "version"], name="unique_trip_audit_version"),
+        ]

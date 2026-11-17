@@ -1,3 +1,4 @@
+import { beginApiSession, endApiSession } from "./services/authSession";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import "./App.css";
@@ -198,6 +199,7 @@ export default function App() {
       });
 
       saveRememberedUser(cleanUsername, remember);
+      beginApiSession(tokens);
       setSession({ tokens, user });
       setPassword("");
       setShowPassword(false);
@@ -218,41 +220,8 @@ export default function App() {
     setBusy(true);
     setError("");
 
-    let tokens = session.tokens;
-
     try {
-      try {
-        await apiRequest("/auth/logout/", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${tokens.access}`,
-          },
-          body: JSON.stringify({
-            refresh: tokens.refresh,
-          }),
-        });
-      } catch (logoutError) {
-        if (!(logoutError instanceof ApiError) || logoutError.status !== 401) {
-          throw logoutError;
-        }
-
-        tokens = await apiRequest<Tokens>("/auth/refresh/", {
-          method: "POST",
-          body: JSON.stringify({
-            refresh: tokens.refresh,
-          }),
-        });
-
-        await apiRequest("/auth/logout/", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${tokens.access}`,
-          },
-          body: JSON.stringify({
-            refresh: tokens.refresh,
-          }),
-        });
-      }
+      await endApiSession();
     } catch {
       setError(
         "Você saiu deste navegador, mas não foi possível confirmar o encerramento no servidor.",
@@ -327,7 +296,11 @@ export default function App() {
               </div>
             </dl>
 
-            <TripsPanel accessToken={session.tokens.access} />
+            <TripsPanel
+              accessToken={session.tokens.access}
+              userId={session.user.id}
+              userRole={session.user.role}
+            />
 
             <button
               className="primary-button"
@@ -337,7 +310,6 @@ export default function App() {
             >
               {busy ? "Saindo…" : "Sair"}
             </button>
-            
           </div>
         ) : (
           <>
@@ -430,11 +402,7 @@ export default function App() {
                 </button>
               </div>
 
-              <button
-                className="primary-button"
-                type="submit"
-                disabled={busy}
-              >
+              <button className="primary-button" type="submit" disabled={busy}>
                 {busy ? (
                   <>
                     <span className="spinner" aria-hidden="true" />

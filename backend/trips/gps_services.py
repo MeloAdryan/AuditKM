@@ -6,10 +6,11 @@ from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from accounts.models import User
+from .audit_report import generate_report
 from .models import Trip, TripLocation
 
 
-def register_trip_location(*, trip_id, actor_id, data):
+def register_trip_location(*, trip_id, actor_id, data, update_report=True):
     payload = {
         "point_id": data["point_id"],
         "latitude": data["latitude"],
@@ -124,5 +125,7 @@ def register_trip_location(*, trip_id, actor_id, data):
             ) from exc
 
         location.save()
+        if update_report and trip.status == Trip.Status.COMPLETED:
+            generate_report(trip.pk, driver, "")
 
         return location, True

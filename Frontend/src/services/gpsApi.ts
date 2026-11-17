@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "./authSession";
 export type GPSPoint = {
   point_id: string;
   latitude: number;
@@ -35,7 +36,7 @@ export async function sendGPSBatch(
   const timer = window.setTimeout(() => controller.abort(), 20000);
 
   try {
-    const response = await fetch(`/api/trips/${tripId}/locations/batch/`, {
+    const response = await authenticatedFetch(`/api/trips/${tripId}/locations/batch/`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -96,3 +97,4 @@ export async function sendGPSBatch(
     window.clearTimeout(timer);
   }
 }
+

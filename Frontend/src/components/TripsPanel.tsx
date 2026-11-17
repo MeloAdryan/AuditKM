@@ -1,3 +1,7 @@
+import TripAuditPanel from "./TripAuditPanel";
+import RouteComparisonPanel from "./RouteComparisonPanel";
+import { authenticatedFetch } from "../services/authSession";
+import { TripOdometerForm, TripPlanForm } from "./TripActions";
 import { useEffect, useState } from "react";
 import "./TripsPanel.css";
 import TripPhotos from "./TripPhotos";
@@ -7,6 +11,8 @@ import LocationCapture from "./LocationCapture";
 type Trip = {
   id: number;
   driver: number;
+  origin_place?: number | null;
+  destination_place?: number | null;
   driver_username: string;
   vehicle: number;
   vehicle_plate: string;
@@ -21,6 +27,14 @@ type Trip = {
   traveled_km: number | null;
   created_at: string;
   updated_at: string;
+};
+
+type TripProgress = {
+  status: string;
+  departed_at: string | null;
+  arrived_at: string | null;
+  arrival_confirmed_at: string | null;
+  returned_at: string | null;
 };
 
 type PaginatedTrips = {
@@ -38,6 +52,8 @@ type ResourceState<T> = {
 
 type TripsPanelProps = {
   accessToken: string;
+  userId: number;
+  userRole: string;
 };
 
 const statusNames: Record<string, string> = {
@@ -93,7 +109,7 @@ function useApiResource<T>(
       controller.abort();
     }, 15000);
 
-    fetch(url, {
+    authenticatedFetch(url, {
       headers: {
         Accept: "application/json",
         Authorization: `Bearer ${accessToken}`,
@@ -164,12 +180,245 @@ function useApiResource<T>(
   };
 }
 
-function TripDetails({
+function TripProgressPanel({
+  tripId,
+  accessToken,
+}: {
+  tripId: number;
+  accessToken: string;
+}) {
+  const [revision, setRevision] = useState(0);
+  const progress = useApiResource<TripProgress>(
+    `/api/trips/${tripId}/progress/`,
+    accessToken,
+    revision,
+  );
+
+  const statusLabels: Record<string, string> = {
+    NO_PLACE_REFERENCE: "Viagem sem referência geográfica de planejamento.",
+    NO_GPS_POINTS: "Aguardando pontos GPS.",
+    AWAITING_DEPARTURE: "Aguardando evidência de saída da origem.",
+    AWAITING_ARRIVAL: "Saída observada. Aguardando chegada ao destino.",
+    AWAITING_ARRIVAL_WITHOUT_DEPARTURE:
+      "Aguardando chegada. A saída da origem ainda não foi observada.",
+    CONFIRMING_ARRIVAL:
+      "Ponto dentro do destino. Aguardando confirmação de permanência.",
+    AWAITING_RETURN: "Chegada observada. Aguardando retorno à origem.",
+    RETURN_OBSERVED: "Retorno à origem observado.",
+  };
+
+  const data = progress.data;
+
+  return (
+    <section className="trip-map-section" aria-label="Etapas do percurso">
+      <div className="trip-map-heading">
+        <h5>Etapas do percurso</h5>
+
+        <button
+          className="trip-button"
+          type="button"
+          disabled={progress.loading}
+          onClick={() => setRevision((value) => value + 1)}
+        >
+          Atualizar etapas
+        </button>
+      </div>
+
+      {progress.loading && <p role="status">Consultando etapas…</p>}
+
+      {progress.error && (
+        <p className="error-message" role="alert">
+          {progress.error}
+        </p>
+      )}
+
+      {data && (
+        <>
+          <p role="status">
+            {statusLabels[data.status] ?? "Estado indisponível."}
+          </p>
+
+          {data.status !== "NO_PLACE_REFERENCE" && (
+            <dl className="trip-information">
+              <div>
+                <dt>Saída observada</dt>
+                <dd>
+                  {data.departed_at
+                    ? formatDate(data.departed_at)
+                    : "Não observada"}
+                </dd>
+              </div>
+
+              <div>
+                <dt>Chegada observada</dt>
+                <dd>{formatDate(data.arrived_at)}</dd>
+              </div>
+
+              <div>
+                <dt>Permanência confirmada</dt>
+                <dd>{formatDate(data.arrival_confirmed_at)}</dd>
+              </div>
+
+              <div>
+                <dt>Retorno observado</dt>
+                <dd>{formatDate(data.returned_at)}</dd>
+              </div>
+            </dl>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+type ApprovedRoute = {
+  id: number;
+  source_trip: number;
+  point_count: number;
+  approved_at: string;
+};
+
+function RouteReferencePanel({
   trip,
   accessToken,
 }: {
   trip: Trip;
   accessToken: string;
+}) {
+  const [reference, setReference] = useState<ApprovedRoute | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [revision, setRevision] = useState(0);
+  const endpoint = `/api/trips/${trip.id}/route-reference/`;
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function loadReference() {
+      try {
+        const response = await authenticatedFetch(endpoint, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: controller.signal,
+        });
+
+        if (response.status === 404) {
+          setReference(null);
+          return;
+        }
+
+        if (!response.ok)
+          throw new Error("Não foi possível consultar a referência.");
+
+        const data = (await response.json()) as ApprovedRoute;
+        if (!controller.signal.aborted) setReference(data);
+      } catch (caught) {
+        if (!controller.signal.aborted) {
+          setError(
+            caught instanceof Error ? caught.message : "Falha na consulta.",
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }
+
+    void loadReference();
+    return () => controller.abort();
+  }, [accessToken, endpoint, revision]);
+
+  async function approve() {
+    if (saving || loading) return;
+    if (
+      !window.confirm(
+        "Aprovar a ida desta viagem como referência para este par de locais?",
+      )
+    )
+      return;
+
+    setSaving(true);
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await authenticatedFetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+
+      const data = (await response.json()) as ApprovedRoute & {
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(data.detail ?? "Não foi possível aprovar a ida.");
+      }
+
+      setMessage(
+        response.status === 201
+          ? `Referência #${data.id} aprovada.`
+          : `Esta viagem já possui a referência #${data.id}.`,
+      );
+      setLoading(true);
+      setRevision((value) => value + 1);
+    } catch (caught) {
+      setError(
+        caught instanceof Error ? caught.message : "Falha na aprovação.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="trip-map-section" aria-label="Rota de referência">
+      <div className="trip-map-heading">
+        <h5>Rota de referência</h5>
+
+        {trip.status === "COMPLETED" && reference?.source_trip !== trip.id && (
+          <button
+            className="trip-button"
+            type="button"
+            disabled={loading || saving}
+            onClick={() => void approve()}
+          >
+            {saving ? "Aprovando…" : "Aprovar ida como referência"}
+          </button>
+        )}
+      </div>
+
+      {loading && <p role="status">Consultando referência…</p>}
+      {error && (
+        <p className="error-message" role="alert">
+          {error}
+        </p>
+      )}
+      {message && <p role="status">{message}</p>}
+      {!loading && reference && (
+        <p>
+          Referência #{reference.id} · Viagem #{reference.source_trip} ·{" "}
+          {reference.point_count} pontos · {formatDate(reference.approved_at)}
+        </p>
+      )}
+      {!loading && !reference && !error && (
+        <p>Sem referência aprovada para este percurso.</p>
+      )}
+    </section>
+  );
+}
+
+function TripDetails({
+  trip,
+  accessToken,
+  canCapture,
+  canApproveReference,
+  onChanged,
+}: {
+  trip: Trip;
+  accessToken: string;
+  canCapture: boolean;
+  canApproveReference: boolean;
+  onChanged: () => void;
 }) {
   return (
     <article className="trip-details">
@@ -247,18 +496,53 @@ function TripDetails({
       <p className="trip-timezone">Horários de Brasília.</p>
 
       <TripPhotos key={trip.id} tripId={trip.id} accessToken={accessToken} />
-      
-            <TripMap
+
+      <TripMap key={trip.id} tripId={trip.id} accessToken={accessToken} />
+
+      <TripProgressPanel
         key={trip.id}
         tripId={trip.id}
         accessToken={accessToken}
       />
-      
-      {trip.status === "IN_PROGRESS" && (
+
+      {canApproveReference && trip.origin_place && trip.destination_place ? (
+        <RouteReferencePanel
+          key={trip.id}
+          trip={trip}
+          accessToken={accessToken}
+        />
+      ) : null}
+
+      {canApproveReference && trip.status === "COMPLETED" && (
+        <RouteComparisonPanel
+          key={trip.id}
+          tripId={trip.id}
+          accessToken={accessToken}
+        />
+      )}
+
+      {canApproveReference && trip.status === "COMPLETED" && (
+        <TripAuditPanel key={trip.id} tripId={trip.id} accessToken={accessToken} />
+      )}
+
+      {canCapture && trip.status === "PLANNED" && (
+        <TripOdometerForm
+          key={trip.id}
+          tripId={trip.id}
+          accessToken={accessToken}
+          stage="start"
+          minimumKm={0}
+          onSaved={onChanged}
+        />
+      )}
+
+      {canCapture && trip.status === "IN_PROGRESS" && (
         <LocationCapture
           key={trip.id}
           tripId={trip.id}
           accessToken={accessToken}
+          startKm={trip.start_km ?? 0}
+          onFinished={onChanged}
         />
       )}
 
@@ -272,7 +556,11 @@ function TripDetails({
   );
 }
 
-export default function TripsPanel({ accessToken }: TripsPanelProps) {
+export default function TripsPanel({
+  accessToken,
+  userId,
+  userRole,
+}: TripsPanelProps) {
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [revision, setRevision] = useState(0);
@@ -296,6 +584,17 @@ export default function TripsPanel({ accessToken }: TripsPanelProps) {
 
   return (
     <section className="trips-panel" aria-labelledby="trips-heading">
+      {(userRole === "ADMIN" || userRole === "MANAGER") && (
+        <TripPlanForm
+          accessToken={accessToken}
+          onCreated={(id) => {
+            setPage(1);
+            setSelectedId(id);
+            setRevision((value) => value + 1);
+          }}
+        />
+      )}
+
       <div className="trips-toolbar">
         <div>
           <h3 id="trips-heading">Viagens</h3>
@@ -416,7 +715,17 @@ export default function TripsPanel({ accessToken }: TripsPanelProps) {
           )}
 
           {detail.data && (
-            <TripDetails trip={detail.data} accessToken={accessToken} />
+            <TripDetails
+              trip={detail.data}
+              accessToken={accessToken}
+              onChanged={() => setRevision((value) => value + 1)}
+              canApproveReference={
+                userRole === "ADMIN" || userRole === "MANAGER"
+              }
+              canCapture={
+                userRole === "DRIVER" && userId === detail.data.driver
+              }
+            />
           )}
         </div>
       </div>

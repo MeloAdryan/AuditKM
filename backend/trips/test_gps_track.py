@@ -222,3 +222,93 @@ class TripTrackAPITests(APITestCase):
 
         self.assertEqual(received_ids, expected_ids)
         self.assertIsNone(second.data["next"])
+
+    def test_progress_detects_departure_arrival_and_return(self):
+        self.trip.place_snapshot = {
+            "origin": {
+                "latitude": "0",
+                "longitude": "0",
+                "radius_m": 100,
+            },
+            "destination": {
+                "latitude": "0",
+                "longitude": "0.0100000",
+                "radius_m": 100,
+            },
+        }
+        self.trip.save(update_fields=["place_snapshot"])
+
+        samples = [
+            (60, "0.0000000", "10.00"),
+            (120, "0.0050000", "10.00"),
+            (180, "0.0100000", "115.00"),
+            (240, "0.0100000", "10.00"),
+            (270, "0.0100000", "10.00"),
+            (300, "0.0000000", "10.00"),
+        ]
+
+        for seconds, longitude, accuracy in samples:
+            TripLocation.objects.create(
+                trip=self.trip,
+                point_id=uuid4(),
+                latitude="0.0000000",
+                longitude=longitude,
+                accuracy_m=accuracy,
+                recorded_at=self.started_at + timedelta(seconds=seconds),
+            )
+
+        response = self.client.get(
+            reverse("trip-progress", kwargs={"pk": self.trip.pk}),
+        )
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["status"], "RETURN_OBSERVED")
+        self.assertEqual(
+            response.data["departed_at"],
+            self.started_at + timedelta(seconds=120),
+        )
+        self.assertEqual(
+            response.data["arrived_at"],
+            self.started_at + timedelta(seconds=240),
+        )
+        self.assertEqual(
+            response.data["returned_at"],
+            self.started_at + timedelta(seconds=300),
+        )
+
+    def test_progress_confirms_arrival_without_observed_departure(self):
+        self.trip.place_snapshot = {
+            "origin": {"latitude": "0", "longitude": "0", "radius_m": 100},
+            "destination": {"latitude": "0", "longitude": "0.01", "radius_m": 100},
+        }
+        self.trip.save(update_fields=["place_snapshot"])
+        url = reverse("trip-progress", kwargs={"pk": self.trip.pk})
+
+        def point(seconds, accuracy):
+            TripLocation.objects.create(
+                trip=self.trip,
+                point_id=uuid4(),
+                latitude="0",
+                longitude="0.01",
+                accuracy_m=accuracy,
+                recorded_at=self.started_at + timedelta(seconds=seconds),
+            )
+
+        for seconds, accuracy in ((60, 10), (120, 115), (130, 10), (200, 10)):
+            point(seconds, accuracy)
+
+        pending = self.client.get(url)
+        self.assertEqual(pending.status_code, 200, pending.data)
+        self.assertEqual(pending.data["status"], "CONFIRMING_ARRIVAL")
+        self.assertIsNone(pending.data["arrived_at"])
+
+        point(230, 10)
+        confirmed = self.client.get(url)
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        self.assertIsNone(confirmed.data["departed_at"])
+        self.assertEqual(confirmed.data["arrived_at"], self.started_at + timedelta(seconds=200))
+        self.assertEqual(
+            confirmed.data["arrival_confirmed_at"],
+            self.started_at + timedelta(seconds=230),
+        )
+

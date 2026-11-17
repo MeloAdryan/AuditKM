@@ -4,6 +4,7 @@ from rest_framework import serializers
 from accounts.models import User
 from vehicles.models import Vehicle
 from .models import Trip
+from places.models import Place
 
 
 class TripSerializer(serializers.ModelSerializer):
@@ -29,9 +30,25 @@ class TripSerializer(serializers.ModelSerializer):
         source="vehicle.plate",
         read_only=True,
     )
+    origin = serializers.CharField(
+        max_length=255,
+        required=False,
+    )
+    destination = serializers.CharField(
+        max_length=255,
+        required=False,
+    )
+    origin_place = serializers.PrimaryKeyRelatedField(
+        queryset=Place.objects.filter(is_active=True),
+        required=False,
+    )
+    destination_place = serializers.PrimaryKeyRelatedField(
+        queryset=Place.objects.filter(is_active=True),
+        required=False,
+    )
 
     traveled_km = serializers.IntegerField(read_only=True)
-
+   
     class Meta:
         model = Trip
 
@@ -43,6 +60,8 @@ class TripSerializer(serializers.ModelSerializer):
             "vehicle_plate",
             "origin",
             "destination",
+            "origin_place",
+            "destination_place",
             "notes",
             "status",
             "start_km",
@@ -52,6 +71,7 @@ class TripSerializer(serializers.ModelSerializer):
             "traveled_km",
             "created_at",
             "updated_at",
+            "place_snapshot"
         ]
 
         read_only_fields = [
@@ -63,6 +83,7 @@ class TripSerializer(serializers.ModelSerializer):
             "ended_at",
             "created_at",
             "updated_at",
+            "place_snapshot"
         ]
 
     def validate(self, attrs):
@@ -71,6 +92,8 @@ class TripSerializer(serializers.ModelSerializer):
             "vehicle",
             "origin",
             "destination",
+            "origin_place",
+            "destination_place",
             "notes",
         }
 
@@ -84,9 +107,52 @@ class TripSerializer(serializers.ModelSerializer):
                 }
             )
 
+        origin_place = attrs.get("origin_place")
+        destination_place = attrs.get("destination_place")
+
+        if origin_place is not None and destination_place is None:
+            raise serializers.ValidationError(
+                {"destination_place": "Selecione também o local de destino."}
+            )
+
+        if destination_place is not None and origin_place is None:
+            raise serializers.ValidationError(
+                {"origin_place": "Selecione também o local de origem."}
+            )
+
+        if origin_place is not None and destination_place is not None:
+            attrs["origin"] = origin_place.name
+            attrs["destination"] = destination_place.name
+            return attrs
+
+        missing_fields = {
+            field: "Informe este campo ou selecione os dois locais cadastrados."
+            for field in ("origin", "destination")
+            if field not in attrs
+        }
+
+        if missing_fields:
+            raise serializers.ValidationError(missing_fields)
+
         return attrs
 
     def create(self, validated_data):
+        origin_place = validated_data.get("origin_place")
+        destination_place = validated_data.get("destination_place")
+
+        if origin_place is not None and destination_place is not None:
+            validated_data["place_snapshot"] = {
+                side: {
+                    "latitude": str(place.latitude),
+                    "longitude": str(place.longitude),
+                    "radius_m": place.radius_m,
+                }
+                for side, place in (
+                    ("origin", origin_place),
+                    ("destination", destination_place),
+                )
+            }
+
         trip = Trip(
             **validated_data,
             status=Trip.Status.PLANNED,
@@ -110,6 +176,7 @@ class TripSerializer(serializers.ModelSerializer):
 
 
 class TripStartSerializer(serializers.Serializer):
+    vehicle_id = serializers.IntegerField(min_value=1, required=False)
     start_km = serializers.IntegerField(
         min_value=0,
         required=True,
@@ -137,6 +204,7 @@ class TripStartSerializer(serializers.Serializer):
         allowed_fields = {
             "start_km",
             "start_odometer_photo",
+            "vehicle_id",
         }
 
         unexpected_fields = set(self.initial_data) - allowed_fields
@@ -150,6 +218,8 @@ class TripStartSerializer(serializers.Serializer):
             )
 
         return attrs
+
+
 class TripFinishSerializer(serializers.Serializer):
     end_km = serializers.IntegerField(
         min_value=0,

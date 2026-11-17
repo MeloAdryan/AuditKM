@@ -1,9 +1,11 @@
+import { authenticatedFetch } from "../services/authSession";
 import { useEffect, useState } from "react";
 import "./TripPhotos.css";
 
 type PhotoProps = {
   tripId: number;
   accessToken: string;
+  photoBase?: string;
   stage: "start" | "end";
   revision: number;
 };
@@ -14,8 +16,14 @@ type PhotoState = {
   error: string;
 };
 
-function OdometerPhoto({ tripId, accessToken, stage, revision }: PhotoProps) {
-  const key = JSON.stringify([tripId, accessToken, stage, revision]);
+function OdometerPhoto({
+  tripId,
+  accessToken,
+  stage,
+  revision,
+  photoBase,
+}: PhotoProps) {
+  const key = JSON.stringify([tripId, accessToken, stage, revision, photoBase]);
 
   const [state, setState] = useState<PhotoState>({
     key: "",
@@ -37,8 +45,10 @@ function OdometerPhoto({ tripId, accessToken, stage, revision }: PhotoProps) {
 
     async function loadPhoto() {
       try {
-        const response = await fetch(
-          `/api/trips/${tripId}/odometer-photo/${stage}/`,
+        const response = await authenticatedFetch(
+          photoBase
+            ? `${photoBase}/${stage}/`
+            : `/api/trips/${tripId}/odometer-photo/${stage}/`,
           {
             headers: {
               Authorization: `Bearer ${accessToken}`,
@@ -107,7 +117,7 @@ function OdometerPhoto({ tripId, accessToken, stage, revision }: PhotoProps) {
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [tripId, accessToken, stage, key]);
+  }, [tripId, accessToken, stage, key, photoBase]);
 
   const current = state.key === key;
   const title = stage === "start" ? "Hodômetro inicial" : "Hodômetro final";
@@ -138,9 +148,14 @@ function OdometerPhoto({ tripId, accessToken, stage, revision }: PhotoProps) {
 type TripPhotosProps = {
   tripId: number;
   accessToken: string;
+  photoBase?: string;
 };
 
-export default function TripPhotos({ tripId, accessToken }: TripPhotosProps) {
+export default function TripPhotos({
+  tripId,
+  accessToken,
+  photoBase,
+}: TripPhotosProps) {
   const [revision, setRevision] = useState(0);
 
   return (
@@ -163,6 +178,7 @@ export default function TripPhotos({ tripId, accessToken }: TripPhotosProps) {
           accessToken={accessToken}
           stage="start"
           revision={revision}
+          photoBase={photoBase}
         />
 
         <OdometerPhoto
@@ -170,6 +186,7 @@ export default function TripPhotos({ tripId, accessToken }: TripPhotosProps) {
           accessToken={accessToken}
           stage="end"
           revision={revision}
+          photoBase={photoBase}
         />
       </div>
     </section>

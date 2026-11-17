@@ -1,3 +1,4 @@
+import { authenticatedFetch } from "../services/authSession";
 import { useEffect, useRef, useState } from "react";
 import * as L from "leaflet";
 import "leaflet/dist/leaflet.css";
@@ -11,7 +12,19 @@ type LocationPoint = {
   recorded_at: string;
 };
 
+export type TripStop = {
+  latitude: number;
+  longitude: number;
+  started_at: string;
+  ended_at: string;
+  duration_seconds: number;
+  place: "origin" | "destination" | null;
+};
+
+const noStops: TripStop[] = [];
+
 type LocationPage = {
+  stops?: TripStop[];
   next: string | null;
   previous: string | null;
   results: LocationPoint[];
@@ -19,6 +32,7 @@ type LocationPage = {
 
 type MapState = {
   key: string;
+  stops: TripStop[];
   points: LocationPoint[];
   error: string;
 };
@@ -42,7 +56,13 @@ function formatTime(value: string): string {
   }).format(date);
 }
 
-function RouteCanvas({ points }: { points: LocationPoint[] }) {
+export function RouteCanvas({
+  points,
+  stops = noStops,
+}: {
+  points: LocationPoint[];
+  stops?: TripStop[];
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -57,14 +77,11 @@ function RouteCanvas({ points }: { points: LocationPoint[] }) {
       scrollWheelZoom: false,
     });
 
-    L.tileLayer(
-      "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      {
-        maxZoom: 19,
-        attribution:
-          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-      },
-    ).addTo(map);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution:
+        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    }).addTo(map);
 
     if (coordinates.length > 1) {
       L.polyline(coordinates, {
@@ -74,12 +91,10 @@ function RouteCanvas({ points }: { points: LocationPoint[] }) {
       }).addTo(map);
     }
 
-        const lastPoint = points[points.length - 1];
+    const lastPoint = points[points.length - 1];
 
     const lastAccuracy =
-      lastPoint.accuracy_m === null
-        ? null
-        : Number(lastPoint.accuracy_m);
+      lastPoint.accuracy_m === null ? null : Number(lastPoint.accuracy_m);
 
     if (
       lastAccuracy !== null &&
@@ -125,6 +140,27 @@ function RouteCanvas({ points }: { points: LocationPoint[] }) {
       map.setView(coordinates[0], 16);
     }
 
+    for (const stop of stops) {
+      const label =
+        stop.place === "origin"
+          ? "Permanência na origem"
+          : stop.place === "destination"
+            ? "Permanência no destino"
+            : "Ponto de parada";
+      const minutes = Math.floor(stop.duration_seconds / 60);
+      L.circleMarker([stop.latitude, stop.longitude], {
+        radius: 7,
+        color: "#ffffff",
+        weight: 2,
+        fillColor: "#a65a12",
+        fillOpacity: 1,
+      })
+        .addTo(map)
+        .bindPopup(
+          `${label} · ${minutes} min<br>${formatTime(stop.started_at)} – ${formatTime(stop.ended_at)}`,
+        );
+    }
+
     const observer = new ResizeObserver(() => {
       map.invalidateSize();
     });
@@ -135,7 +171,7 @@ function RouteCanvas({ points }: { points: LocationPoint[] }) {
       observer.disconnect();
       map.remove();
     };
-  }, [points]);
+  }, [points, stops]);
 
   return (
     <div
@@ -147,16 +183,14 @@ function RouteCanvas({ points }: { points: LocationPoint[] }) {
   );
 }
 
-export default function TripMap({
-  tripId,
-  accessToken,
-}: TripMapProps) {
+export default function TripMap({ tripId, accessToken }: TripMapProps) {
   const [revision, setRevision] = useState(0);
 
   const key = JSON.stringify([tripId, accessToken, revision]);
 
   const [state, setState] = useState<MapState>({
     key: "",
+    stops: [],
     points: [],
     error: "",
   });
@@ -171,9 +205,10 @@ export default function TripMap({
       controller.abort();
     }, 60000);
 
-        async function loadPoints() {
+    async function loadPoints() {
       try {
         const points: LocationPoint[] = [];
+        let stops: TripStop[] = [];
         const receivedIds = new Set<number>();
         const visitedPages = new Set<string>();
 
@@ -198,7 +233,7 @@ export default function TripMap({
             );
           }
 
-          const response = await fetch(nextUrl, {
+          const response = await authenticatedFetch(nextUrl, {
             headers: {
               Accept: "application/json",
               Authorization: `Bearer ${accessToken}`,
@@ -220,11 +255,11 @@ export default function TripMap({
           }
 
           const data = (await response.json()) as LocationPage;
+          if (pages === 1) stops = data.stops ?? [];
 
           if (
             !Array.isArray(data.results) ||
-            (data.next !== null &&
-              typeof data.next !== "string")
+            (data.next !== null && typeof data.next !== "string")
           ) {
             throw new Error(
               "O serviço retornou uma página de percurso inválida.",
@@ -244,9 +279,7 @@ export default function TripMap({
               longitude < -180 ||
               longitude > 180
             ) {
-              throw new Error(
-                "O percurso contém um ponto inválido.",
-              );
+              throw new Error("O percurso contém um ponto inválido.");
             }
 
             if (receivedIds.has(point.id)) {
@@ -262,10 +295,7 @@ export default function TripMap({
           if (data.next === null) {
             nextUrl = null;
           } else {
-            const address = new URL(
-              data.next,
-              window.location.origin,
-            );
+            const address = new URL(data.next, window.location.origin);
 
             if (address.pathname !== endpoint) {
               throw new Error(
@@ -276,9 +306,7 @@ export default function TripMap({
             const cursor = address.searchParams.get("cursor");
 
             if (!cursor) {
-              throw new Error(
-                "O serviço retornou uma continuação sem cursor.",
-              );
+              throw new Error("O serviço retornou uma continuação sem cursor.");
             }
 
             const parameters = new URLSearchParams({
@@ -293,6 +321,7 @@ export default function TripMap({
 
         setState({
           key,
+          stops,
           points,
           error: "",
         });
@@ -301,6 +330,7 @@ export default function TripMap({
 
         setState({
           key,
+          stops: [],
           points: [],
           error: timedOut
             ? "O percurso demorou para carregar. Tente atualizar."
@@ -344,9 +374,7 @@ export default function TripMap({
         </button>
       </div>
 
-      {loading && (
-        <p role="status">Carregando pontos GPS…</p>
-      )}
+      {loading && <p role="status">Carregando pontos GPS…</p>}
 
       {current && state.error && (
         <div className="error-message" role="alert">
@@ -362,7 +390,10 @@ export default function TripMap({
 
       {current && !state.error && first && last && (
         <>
-          <RouteCanvas points={state.points} />
+          <RouteCanvas points={state.points} stops={state.stops} />
+          {state.stops.length > 0 && (
+            <p>Permanências registradas no mapa: {state.stops.length}.</p>
+          )}
 
           <div className="trip-map-legend">
             <span>
@@ -403,8 +434,8 @@ export default function TripMap({
           </dl>
 
           <p className="trip-map-note">
-            As linhas ligam os pontos GPS registrados e não
-            comprovam o caminho entre eles. Horários de Brasília.
+            As linhas ligam os pontos GPS registrados e não comprovam o caminho
+            entre eles. Horários de Brasília.
           </p>
         </>
       )}

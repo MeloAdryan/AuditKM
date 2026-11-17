@@ -1,3 +1,4 @@
+import { TripOdometerForm } from "./TripActions";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { sendGPSBatch } from "../services/gpsApi";
 import type { GPSPoint } from "../services/gpsApi";
@@ -5,12 +6,17 @@ import type { GPSPoint } from "../services/gpsApi";
 type LocationCaptureProps = {
   tripId: number;
   accessToken: string;
+  startKm: number;
+  onFinished: () => void;
 };
 
 export default function LocationCapture({
   tripId,
   accessToken,
+  startKm,
+  onFinished,
 }: LocationCaptureProps) {
+  const [finishing, setFinishing] = useState(false);
   const [running, setRunning] = useState(false);
   const [sending, setSending] = useState(false);
   const [pending, setPending] = useState(0);
@@ -211,7 +217,7 @@ export default function LocationCapture({
         <button
           className="trip-button"
           type="button"
-          disabled={!running && sending}
+          disabled={finishing || (!running && sending)}
           onClick={running ? stopCollection : startCollection}
         >
           {running ? "Parar coleta" : "Iniciar coleta"}
@@ -220,7 +226,7 @@ export default function LocationCapture({
         <button
           className="trip-button"
           type="button"
-          disabled={sending || pending === 0}
+          disabled={finishing || sending || pending === 0}
           onClick={() => void flushQueue()}
         >
           {sending ? "Enviando…" : "Enviar pendentes"}
@@ -268,6 +274,17 @@ export default function LocationCapture({
         conta ou fechar a página, pare a coleta e envie todos os pendentes.
         Ainda não há armazenamento offline persistente.
       </p>
+
+      <TripOdometerForm
+        tripId={tripId}
+        accessToken={accessToken}
+        stage="finish"
+        minimumKm={startKm}
+        blocked={running || sending || pending > 0}
+        onSaved={onFinished}
+        onSavingChange={setFinishing}
+      />
     </section>
   );
 }
+

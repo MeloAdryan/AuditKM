@@ -8,13 +8,14 @@ from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from accounts.models import User
 from vehicles.models import Vehicle
+from .audit_report import generate_report
 from .models import Trip
 
 
 logger = logging.getLogger(__name__)
 
 
-def start_trip(*, trip_id, actor_id, start_km, photo):
+def start_trip(*, trip_id, actor_id, start_km, photo, vehicle_id=None):
     uploaded_photo = None
 
     try:
@@ -23,10 +24,6 @@ def start_trip(*, trip_id, actor_id, start_km, photo):
 
             driver = User.objects.select_for_update().get(
                 pk=trip.driver_id
-            )
-
-            vehicle = Vehicle.objects.select_for_update().get(
-                pk=trip.vehicle_id
             )
 
             if (
@@ -46,6 +43,12 @@ def start_trip(*, trip_id, actor_id, start_km, photo):
                         )
                     }
                 )
+
+            vehicle = Vehicle.objects.select_for_update().filter(
+                pk=vehicle_id if vehicle_id is not None else trip.vehicle_id
+            ).first()
+            if vehicle is None:
+                raise ValidationError({"vehicle_id": "Veículo não encontrado."})
 
             if vehicle.status != Vehicle.Status.ACTIVE:
                 raise ValidationError(
@@ -112,6 +115,7 @@ def start_trip(*, trip_id, actor_id, start_km, photo):
 
             trip.save(
                 update_fields=[
+                    "vehicle",
                     "start_km",
                     "start_odometer_photo",
                     "started_at",
@@ -240,6 +244,7 @@ def finish_trip(*, trip_id, actor_id, end_km, photo):
                     "updated_at",
                 ]
             )
+            generate_report(trip.pk, driver, "")
 
         return trip
 

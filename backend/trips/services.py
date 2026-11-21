@@ -1,4 +1,5 @@
 import logging
+from datetime import timedelta
 from uuid import uuid4
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -138,7 +139,7 @@ def start_trip(*, trip_id, actor_id, start_km, photo, vehicle_id=None):
         raise
 
 
-def finish_trip(*, trip_id, actor_id, end_km, photo):
+def finish_trip(*, trip_id, actor_id, end_km, photo, finish_operation_id=None, captured_at=None):
     uploaded_photo = None
 
     try:
@@ -161,6 +162,21 @@ def finish_trip(*, trip_id, actor_id, end_km, photo):
                 raise PermissionDenied(
                     "Somente o motorista responsável pode finalizar a viagem."
                 )
+
+            if trip.status == Trip.Status.COMPLETED and finish_operation_id is not None and trip.finish_operation_id == finish_operation_id:
+                if trip.end_km != end_km or (captured_at is not None and trip.ended_at != captured_at):
+                    raise ValidationError({"finish_operation_id": "Este envio já foi confirmado com outros dados."})
+                return trip
+
+            if captured_at is not None:
+                if finish_operation_id is None:
+                    raise ValidationError({"finish_operation_id": "Identifique a operação para finalizar com horário do aparelho."})
+                if trip.started_at is None or captured_at < trip.started_at:
+                    raise ValidationError({"captured_at": "A finalização deve ocorrer após o início."})
+                if captured_at > timezone.now() + timedelta(seconds=30):
+                    raise ValidationError({"captured_at": "O horário de finalização está no futuro."})
+                if trip.locations.filter(recorded_at__gt=captured_at).exists():
+                    raise ValidationError({"captured_at": "Há pontos capturados depois desse horário de finalização."})
 
             if trip.status != Trip.Status.IN_PROGRESS:
                 raise ValidationError(
@@ -211,7 +227,8 @@ def finish_trip(*, trip_id, actor_id, end_km, photo):
             trip.vehicle = vehicle
             trip.end_km = end_km
             trip.end_odometer_photo = photo
-            trip.ended_at = timezone.now()
+            trip.ended_at = captured_at or timezone.now()
+            trip.finish_operation_id = finish_operation_id
             trip.status = Trip.Status.COMPLETED
 
             uploaded_photo = trip.end_odometer_photo
@@ -228,6 +245,7 @@ def finish_trip(*, trip_id, actor_id, end_km, photo):
 
             trip.save(
                 update_fields=[
+                    "finish_operation_id",
                     "end_km",
                     "end_odometer_photo",
                     "ended_at",

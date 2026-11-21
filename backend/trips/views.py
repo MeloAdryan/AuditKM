@@ -196,6 +196,8 @@ class TripViewSet(
                 trip_id=trip.pk,
                 actor_id=request.user.pk,
                 end_km=serializer.validated_data["end_km"],
+                finish_operation_id=serializer.validated_data.get("finish_operation_id"),
+                captured_at=serializer.validated_data.get("captured_at"),
                 photo=serializer.validated_data["end_odometer_photo"],
             )
         except IntegrityError:

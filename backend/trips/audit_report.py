@@ -1,13 +1,14 @@
 from json import dumps, loads
+from datetime import datetime
 
 from django.db import transaction
 from django.db.models import Count, Max
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
-from .geofence import evaluate_trip_progress
+from .geofence import distance_m, evaluate_trip_progress
 from .models import Trip, TripAuditReport
-from .route_comparison import MAX_POINTS, compare_outbound_route
+from .route_comparison import MAX_POINTS, MAX_GAP_SECONDS, compare_outbound_route, qualified_segments
 from .route_reference import serialize_point
 from .stops import detect_trip_stops
 
@@ -37,6 +38,26 @@ def generate_report(trip_id, actor, justification):
             for point in trip.locations.order_by("recorded_at", "id").iterator()
         ]
 
+    comparison = compare_outbound_route(trip)
+    if comparison["status"] != "COMPARED" and track:
+        segments = qualified_segments(track)
+        gps_km = round(sum(
+            distance_m(left["latitude"], left["longitude"], right["latitude"], right["longitude"])
+            for left, right in segments
+        ) / 1000, 3) if segments else None
+        complete = (
+            bool(segments) and len(segments) == len(track) - 1
+            and trip.started_at is not None and trip.ended_at is not None
+            and 0 <= (datetime.fromisoformat(track[0]["recorded_at"]) - trip.started_at).total_seconds() <= MAX_GAP_SECONDS
+            and 0 <= (trip.ended_at - datetime.fromisoformat(track[-1]["recorded_at"])).total_seconds() <= MAX_GAP_SECONDS
+        )
+        comparison.update({
+            "gps_km": gps_km,
+            "gps_coverage": "ESTIMATED" if complete else "PARTIAL",
+            "km_difference": round(gps_km - trip.traveled_km, 3)
+            if complete and gps_km is not None and trip.traveled_km is not None else None,
+        })
+
     snapshot = {
         "origin": trip.origin,
         "destination": trip.destination,
@@ -60,7 +81,7 @@ def generate_report(trip_id, actor, justification):
             "start": trip.start_odometer_photo.name or "",
             "end": trip.end_odometer_photo.name or "",
         },
-        "comparison": compare_outbound_route(trip),
+        "comparison": comparison,
     }
 
     snapshot = loads(dumps(snapshot))

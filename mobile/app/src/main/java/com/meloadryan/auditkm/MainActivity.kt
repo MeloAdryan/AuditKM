@@ -133,7 +133,7 @@ private fun AuditKmMobile() {
         LoginScreen(
             loading = loading,
             error = error,
-            onLogin = { username, password ->
+            onLogin = { username, password, rememberMe ->
                 if (!loading) {
                     loading = true
                     error = ""
@@ -143,8 +143,12 @@ private fun AuditKmMobile() {
                             check(debug) { "O endereço de teste está disponível na versão debug." }
                             val loggedIn = withContext(Dispatchers.IO) {
                                 verifyDriverLogin(username, password).also {
-                                    it.sessionStore = sessionStore
-                                    sessionStore.save(it)
+                                    if (rememberMe) {
+                                        sessionStore.save(it)
+                                        it.sessionStore = sessionStore
+                                    } else {
+                                        sessionStore.clear()
+                                    }
                                 }
                             }
                             showPermissionScreen = ContextCompat.checkSelfPermission(
@@ -162,6 +166,11 @@ private fun AuditKmMobile() {
                 }
             }
         )
+    } else if (activeSession.role in setOf("ADMIN", "MANAGER")) {
+        AdminAuditScreen(activeSession) { notice ->
+            error = notice
+            session = null
+        }
     } else if (showPermissionScreen) {
         DriverPermissionScreen(onContinue = { showPermissionScreen = false })
     } else {
@@ -209,16 +218,18 @@ private fun DriverPermissionScreen(onContinue: () -> Unit) {
 
 internal class DriverSession(
     val username: String,
+    val role: String = "DRIVER",
     var accessToken: String,
     var refreshToken: String,
     var sessionStore: DriverSessionStore? = null
 ) {
-    var closed = false
+    @Volatile var closed = false
+    init { DriverSessionRegistry.current = this }
 }
 
-private class ApiFailure(val status: Int, message: String) : IllegalStateException(message)
+internal class ApiFailure(val status: Int, message: String) : IllegalStateException(message)
 
-private data class MobileTrip(
+internal data class MobileTrip(
     val id: Int,
     val origin: String,
     val destination: String,
@@ -234,19 +245,20 @@ private data class MobileTripPage(
     val hasNext: Boolean
 )
 
-private fun DriverSession.authenticatedRequest(
+internal fun DriverSession.authenticatedRequest(
     path: String,
+    method: String? = null,
     body: (() -> JSONObject)? = null
 ): JSONObject {
     try {
-        return requestJson(path, credentials = body?.invoke(), accessToken = accessToken)
+        return requestJson(path, credentials = body?.invoke(), accessToken = accessToken, httpMethod = method)
     } catch (failure: ApiFailure) {
         if (failure.status != 401) throw failure
     }
 
     renewTokens()
 
-    return requestJson(path, credentials = body?.invoke(), accessToken = accessToken)
+    return requestJson(path, credentials = body?.invoke(), accessToken = accessToken, httpMethod = method)
 }
 
 private fun DriverSession.renewTokens() {
@@ -266,7 +278,7 @@ private fun DriverSession.loadTrips(page: Int): MobileTripPage {
     return MobileTripPage(trips, !response.isNull("next"))
 }
 
-private fun JSONObject.toMobileTrip() = MobileTrip(
+internal fun JSONObject.toMobileTrip() = MobileTrip(
     id = getInt("id"),
     origin = getString("origin"),
     destination = getString("destination"),
@@ -295,6 +307,7 @@ private fun MobileTrip.statusLabel(): String = when (status) {
     "PLANNED" -> "Planejada"
     "IN_PROGRESS" -> "Em andamento"
     "COMPLETED" -> "Finalizada"
+    "FINISH_PENDING" -> "Finalização pendente de envio"
     "CANCELLED" -> "Cancelada"
     else -> "Estado indisponível"
 }
@@ -337,6 +350,9 @@ private fun OdometerAction(
         }
     }
     val selectedVehicle = vehicleList?.find { it.id == vehicleId }
+    val startPermissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        error = "Confira as permissões e toque em Iniciar viagem novamente."
+    }
 
     val camera = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
@@ -446,6 +462,11 @@ private fun OdometerAction(
         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
         colors = ButtonDefaults.buttonColors(containerColor = Navy),
         onClick = {
+            if (saving) return@Button
+            if (starting && ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                startPermissions.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
+                return@Button
+            }
             val km = kilometers.toLongOrNull()
             val file = photoPath?.let(::File)
 
@@ -466,12 +487,29 @@ private fun OdometerAction(
 
                     scope.launch {
                         try {
+                            if (!starting && TripLocationService.state.value.tripId == trip.id) {
+                                context.stopService(Intent(context, TripLocationService::class.java))
+                                kotlinx.coroutines.withTimeout(10_000L) {
+                                    while (TripLocationService.state.value.tripId == trip.id) delay(50L)
+                                }
+                            }
                             val updatedTrip = withContext(Dispatchers.IO) {
                                 synchronized(session) {
-                                    session.submitOdometer(trip.id, starting, km, file, selectedVehicle?.id)
+                                    if (starting) session.submitOdometer(trip.id, true, km, file, selectedVehicle?.id)
+                                    else TripFinishQueue.submit(context.applicationContext, session, trip, km, file)
                                 }
                             }
                             file.delete()
+                            if (starting) {
+                                try {
+                                    TripLocationService.pendingSession = session
+                                    ContextCompat.startForegroundService(context, Intent(context, TripLocationService::class.java)
+                                        .putExtra(TripLocationService.EXTRA_TRIP_ID, trip.id))
+                                } catch (_: Exception) {
+                                    TripLocationService.pendingSession = null
+                                    TripLocationService.state.value = TrackingState(error = "Viagem iniciada. Não foi possível ativar a coleta GPS. Verifique a localização e toque em Iniciar coleta.")
+                                }
+                            }
                             onSaved(updatedTrip)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -506,12 +544,14 @@ private fun TripRouteCard(trip: MobileTrip) {
     }
 }
 
-private fun DriverSession.submitOdometer(
+internal fun DriverSession.submitOdometer(
     tripId: Int,
     starting: Boolean,
     kilometers: Long,
     photo: File,
-    vehicleId: Int?
+    vehicleId: Int?,
+    operationId: String? = null,
+    capturedAt: String? = null
 ): MobileTrip {
     val action = if (starting) "start" else "finish"
     val prefix = if (starting) "start" else "end"
@@ -524,6 +564,13 @@ private fun DriverSession.submitOdometer(
             accessToken = accessToken,
             contentType = "multipart/form-data; boundary=$boundary",
             writeBody = { stream ->
+                if (!starting && operationId != null && capturedAt != null) {
+                    for ((field, value) in listOf("finish_operation_id" to operationId, "captured_at" to capturedAt)) {
+                        stream.write(("--$boundary\r\n" +
+                            "Content-Disposition: form-data; name=\"$field\"\r\n\r\n" +
+                            "$value\r\n").toByteArray(Charsets.UTF_8))
+                    }
+                }
                 if (starting && vehicleId != null) {
                     stream.write(
                         ("--$boundary\r\n" +
@@ -796,6 +843,7 @@ private fun DriverTripsScreen(
         while (true) {
             if (TripLocationService.state.value.tripId == null && !signingOut) {
                 withContext(Dispatchers.IO) {
+                    TripFinishQueue.synchronize(applicationContext, session)
                     for (tripId in TripPointQueue.pendingTripIds(applicationContext)) {
                         try {
                             session.syncTripPoints(applicationContext, tripId, maxBatches = 1)
@@ -806,6 +854,12 @@ private fun DriverTripsScreen(
                         }
                     }
                 }
+                val pending = withContext(Dispatchers.IO) { TripFinishQueue.pendingTrips(applicationContext, session.username) }
+                val shown = selected
+                if (shown?.status == "FINISH_PENDING" && pending.none { it.id == shown.id }) {
+                    selected = shown.copy(status = "COMPLETED")
+                    revision += 1
+                }
             }
             delay(30_000L)
         }
@@ -813,11 +867,18 @@ private fun DriverTripsScreen(
 
     LaunchedEffect(page, revision) {
         try {
-            result = withContext(Dispatchers.IO) { synchronized(session) { session.loadTrips(page) } }
+            result = withContext(Dispatchers.IO) {
+                synchronized(session) {
+                    val remote = session.loadTrips(page)
+                    remote.copy(trips = remote.trips.map { TripFinishQueue.overlay(applicationContext, session.username, it) })
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             error = failure.message ?: "Não foi possível carregar as viagens."
+            val pending = withContext(Dispatchers.IO) { TripFinishQueue.pendingTrips(applicationContext, session.username) }
+            if (pending.isNotEmpty()) result = MobileTripPage(pending, false)
         } finally {
             loading = false
         }
@@ -845,6 +906,7 @@ private fun DriverTripsScreen(
                 "PLANNED" -> "Iniciar viagem"
                 "IN_PROGRESS" -> if (openingFinishForm) "Finalizar viagem" else "Viagem em andamento"
                 "COMPLETED" -> "Viagem concluída"
+                "FINISH_PENDING" -> "Finalização salva no celular"
                 else -> "Detalhes da viagem"
             },
             color = Navy,
@@ -867,9 +929,7 @@ private fun DriverTripsScreen(
                 modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (openingFinishForm && TripLocationService.state.value.tripId != null) {
-                    Text("Encerrando a coleta…", color = SecondaryText)
-                } else if (trip.status == "PLANNED" || openingFinishForm) {
+                if (trip.status == "PLANNED" || openingFinishForm) {
                     key(trip.id, trip.status) {
                         OdometerAction(
                             session = session,
@@ -886,7 +946,7 @@ private fun DriverTripsScreen(
                     Text("Viagem #${trip.id}", fontWeight = FontWeight.Bold)
                     Text(trip.statusLabel(), color = DarkTeal)
                     TripRouteCard(trip)
-                    if (trip.status == "COMPLETED") {
+                    if (trip.status == "COMPLETED" || trip.status == "FINISH_PENDING") {
                         val start = trip.startKm
                         val end = trip.endKm
                         if (start != null && end != null && end >= start) {
@@ -897,6 +957,22 @@ private fun DriverTripsScreen(
                     Text("Hodômetro inicial: ${trip.startKm?.let { "$it km" } ?: "Não informado"}")
                     Text("Hodômetro final: ${trip.endKm?.let { "$it km" } ?: "Não informado"}")
                     if (trip.notes.isNotBlank()) Text("Observações: ${trip.notes}")
+                    if (trip.status == "FINISH_PENDING") {
+                        Text("A foto e a quilometragem estão salvas. A confirmação no servidor será feita quando houver conexão.", color = DarkTeal)
+                        var finishNotice by remember(trip.id) { mutableStateOf("") }
+                        OutlinedButton(enabled = !syncingPoints, onClick = {
+                            syncingPoints = true
+                            scope.launch {
+                                try {
+                                    selected = withContext(Dispatchers.IO) { TripFinishQueue.sendOne(applicationContext, session, trip.id) }
+                                    refresh(page)
+                                } catch (failure: Exception) {
+                                    finishNotice = failure.message ?: "Finalização continua pendente."
+                                } finally { syncingPoints = false }
+                            }
+                        }) { Text("Enviar finalização") }
+                        if (finishNotice.isNotBlank()) Text(finishNotice, color = SecondaryText)
+                    }
                     if (trip.status == "IN_PROGRESS" && !savingOdometer && !syncingPoints) {
                         TrackingControls(session, trip.id)
                     }
@@ -918,9 +994,6 @@ private fun DriverTripsScreen(
                                     TripLocationService.state.value.tripId == trip.id),
                             colors = ButtonDefaults.buttonColors(containerColor = Navy),
                             onClick = {
-                                if (TripLocationService.state.value.tripId == trip.id) {
-                                    applicationContext.stopService(Intent(applicationContext, TripLocationService::class.java))
-                                }
                                 openingFinishForm = true
                             }
                         ) { Text("Finalizar viagem") }
@@ -957,6 +1030,7 @@ private fun DriverTripsScreen(
                                             }
                                         } finally {
                                             session.closed = true
+                                            FinishSyncJobService.cancel(applicationContext)
                                             session.sessionStore?.clear()
                                         }
                                     }
@@ -981,7 +1055,7 @@ private fun DriverTripsScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 val groups = result?.trips.orEmpty().groupBy { it.status }
-                val statuses = listOf("IN_PROGRESS", "PLANNED", "COMPLETED")
+                val statuses = listOf("IN_PROGRESS", "FINISH_PENDING", "PLANNED", "COMPLETED")
                 (statuses + groups.keys.filterNot { it in statuses }).forEach { status ->
                     val trips = groups[status].orEmpty()
                     if (trips.isNotEmpty()) {
@@ -1049,12 +1123,13 @@ private fun verifyDriverLogin(username: String, password: String): DriverSession
     val tokens = requestJson("/api/auth/login/", credentials = credentials)
     val profile = requestJson("/api/auth/me/", accessToken = tokens.getString("access"))
 
-    check(profile.getString("role") == "DRIVER") {
-        "Entre com uma conta de motorista."
+    check(profile.getString("role") in setOf("DRIVER", "ADMIN", "MANAGER")) {
+        "Seu perfil não possui acesso ao aplicativo."
     }
 
     return DriverSession(
         username = profile.getString("username"),
+        role = profile.getString("role"),
         accessToken = tokens.getString("access"),
         refreshToken = tokens.getString("refresh")
     )
@@ -1065,7 +1140,8 @@ private fun requestJson(
     credentials: JSONObject? = null,
     accessToken: String? = null,
     contentType: String? = null,
-    writeBody: ((OutputStream) -> Unit)? = null
+    writeBody: ((OutputStream) -> Unit)? = null,
+    httpMethod: String? = null
 ): JSONObject {
     val connection = URI("http://127.0.0.1:8000$path")
         .toURL()
@@ -1082,7 +1158,7 @@ private fun requestJson(
         }
 
         if (credentials != null) {
-            connection.requestMethod = "POST"
+            connection.requestMethod = httpMethod ?: "POST"
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             connection.outputStream.use { stream ->
@@ -1091,7 +1167,7 @@ private fun requestJson(
         }
 
         if (writeBody != null) {
-            connection.requestMethod = "POST"
+            connection.requestMethod = httpMethod ?: "POST"
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", requireNotNull(contentType))
             connection.outputStream.use(writeBody)
@@ -1123,7 +1199,9 @@ private fun requestJson(
         if (status == 204) return JSONObject()
 
         return connection.inputStream.bufferedReader(Charsets.UTF_8).use {
-            JSONObject(it.readText())
+            val content = it.readText()
+            if (content.trimStart().startsWith("[")) JSONObject().put("results", JSONArray(content))
+            else JSONObject(content)
         }
     } catch (failure: IOException) {
         throw IllegalStateException(
@@ -1140,9 +1218,10 @@ private fun requestJson(
 private fun LoginScreen(
     loading: Boolean = false,
     error: String = "",
-    onLogin: (String, String) -> Unit = { _, _ -> }
+    onLogin: (String, String, Boolean) -> Unit = { _, _, _ -> }
 ) {
     var username by rememberSaveable { mutableStateOf("") }
+    var rememberMe by rememberSaveable { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
 
@@ -1353,10 +1432,14 @@ private fun LoginScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Checkbox(
-                            checked = false,
-                            onCheckedChange = null,
-                            enabled = false,
-                            modifier = Modifier.size(24.dp)
+                            checked = rememberMe,
+                            onCheckedChange = { rememberMe = it },
+                            enabled = !loading,
+                            modifier = Modifier.semantics { contentDescription = "Lembrar de mim" },
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = DarkTeal,
+                                uncheckedColor = SecondaryText
+                            )
                         )
 
                         Spacer(modifier = Modifier.width(6.dp))
@@ -1396,7 +1479,7 @@ private fun LoginScreen(
                     Button(
                         onClick = {
                             focusManager.clearFocus()
-                            onLogin(username.trim(), password)
+                            onLogin(username.trim(), password, rememberMe)
                         },
                         enabled = !loading && username.isNotBlank() && password.isNotEmpty(),
                         modifier = Modifier

@@ -28,7 +28,16 @@ internal object TripPointQueue {
         check(directory.isDirectory || directory.mkdirs()) {
             "Não foi possível preparar a fila GPS."
         }
-        storage.baseFile.appendText(point.toString() + "\n")
+        val lines = readLines(storage)
+        val output = storage.startWrite()
+        try {
+            for (line in lines) output.write((line + "\n").toByteArray(Charsets.UTF_8))
+            output.write((point.toString() + "\n").toByteArray(Charsets.UTF_8))
+            storage.finishWrite(output)
+        } catch (failure: Exception) {
+            storage.failWrite(output)
+            throw failure
+        }
     }
 
     @Synchronized

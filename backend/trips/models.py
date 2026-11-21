@@ -109,6 +109,8 @@ class Trip(models.Model):
         blank=True,
     )
 
+    finish_operation_id = models.UUIDField(null=True, blank=True, editable=False)
+
     notes = models.TextField(
         "Observações",
         blank=True,

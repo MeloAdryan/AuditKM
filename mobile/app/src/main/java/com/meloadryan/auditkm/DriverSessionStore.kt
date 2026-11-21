@@ -17,6 +17,8 @@ internal class DriverSessionStore(context: Context) {
     private val storage = AtomicFile(File(context.noBackupFilesDir, "driver-session.bin"))
 
     fun restore(): DriverSession? {
+        DriverSessionRegistry.current?.takeUnless { it.closed }?.let { return it }
+
         val encrypted = try {
             storage.readFully()
         } catch (_: FileNotFoundException) {
@@ -34,6 +36,7 @@ internal class DriverSessionStore(context: Context) {
 
         return DriverSession(
             username = data.getString("username"),
+            role = data.optString("role", "DRIVER"),
             accessToken = data.getString("access"),
             refreshToken = data.getString("refresh"),
             sessionStore = this
@@ -47,6 +50,7 @@ internal class DriverSessionStore(context: Context) {
 
         val data = JSONObject()
             .put("username", session.username)
+            .put("role", session.role)
             .put("access", session.accessToken)
             .put("refresh", session.refreshToken)
         val encrypted = cipher.iv + cipher.doFinal(data.toString().encodeToByteArray())

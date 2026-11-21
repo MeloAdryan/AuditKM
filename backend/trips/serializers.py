@@ -221,6 +221,9 @@ class TripStartSerializer(serializers.Serializer):
 
 
 class TripFinishSerializer(serializers.Serializer):
+    finish_operation_id = serializers.UUIDField(required=False)
+    captured_at = serializers.DateTimeField(required=False)
+
     end_km = serializers.IntegerField(
         min_value=0,
         required=True,
@@ -248,6 +251,8 @@ class TripFinishSerializer(serializers.Serializer):
         allowed_fields = {
             "end_km",
             "end_odometer_photo",
+            "finish_operation_id",
+            "captured_at",
         }
 
         unexpected_fields = set(self.initial_data) - allowed_fields

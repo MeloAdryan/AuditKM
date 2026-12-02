@@ -1,16 +1,16 @@
 from json import dumps, loads
-from datetime import datetime
 
 from django.db import transaction
 from django.db.models import Count, Max
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
-from .geofence import distance_m, evaluate_trip_progress
-from .models import Trip, TripAuditReport
-from .route_comparison import MAX_POINTS, MAX_GAP_SECONDS, compare_outbound_route, qualified_segments
+from .geofence import evaluate_trip_progress
+from .models import Trip, TripAuditReport, RouteReference
+from .route_comparison import compare_outbound_route
 from .route_reference import serialize_point
-from .stops import detect_trip_stops
+from .gps_summary import summarize_trip_gps
+from .stops import detect_trip_stops, detect_trip_gaps, STOP_DETECTION_VERSION
 
 
 class AuditReportInput(serializers.Serializer):
@@ -31,32 +31,24 @@ def generate_report(trip_id, actor, justification):
 
     inventory = point_inventory(trip)
     progress = evaluate_trip_progress(trip)
-    track = []
-    if inventory["count"] <= MAX_POINTS:
-        track = [
-            serialize_point(point)
-            for point in trip.locations.order_by("recorded_at", "id").iterator()
-        ]
+    track = [
+        serialize_point(point)
+        for point in trip.locations.order_by("recorded_at", "id").iterator(chunk_size=1000)
+    ]
+    comparison = compare_outbound_route(trip, preloaded_points=track)
+    if comparison.get("status") == "COMPARED":
+        reference = RouteReference.objects.select_related("approved_by").filter(pk=comparison["reference_id"]).first()
+        if reference is not None:
+            comparison["reference_approved_at"] = reference.approved_at.isoformat()
+            comparison["reference_approved_by"] = reference.approved_by.get_username()
 
-    comparison = compare_outbound_route(trip)
-    if comparison["status"] != "COMPARED" and track:
-        segments = qualified_segments(track)
-        gps_km = round(sum(
-            distance_m(left["latitude"], left["longitude"], right["latitude"], right["longitude"])
-            for left, right in segments
-        ) / 1000, 3) if segments else None
-        complete = (
-            bool(segments) and len(segments) == len(track) - 1
-            and trip.started_at is not None and trip.ended_at is not None
-            and 0 <= (datetime.fromisoformat(track[0]["recorded_at"]) - trip.started_at).total_seconds() <= MAX_GAP_SECONDS
-            and 0 <= (trip.ended_at - datetime.fromisoformat(track[-1]["recorded_at"])).total_seconds() <= MAX_GAP_SECONDS
-        )
-        comparison.update({
-            "gps_km": gps_km,
-            "gps_coverage": "ESTIMATED" if complete else "PARTIAL",
-            "km_difference": round(gps_km - trip.traveled_km, 3)
-            if complete and gps_km is not None and trip.traveled_km is not None else None,
-        })
+    stops = detect_trip_stops(trip)
+    gps_audit = summarize_trip_gps(trip, stops)
+    comparison.update({
+        "gps_km": gps_audit["gps_km"],
+        "gps_coverage": gps_audit["coverage_status"],
+        "km_difference": gps_audit["difference_km"],
+    })
 
     snapshot = {
         "origin": trip.origin,
@@ -74,9 +66,18 @@ def generate_report(trip_id, actor, justification):
         },
         "point_inventory": inventory,
         "pending_status": "UNKNOWN",
-        "track_omitted": inventory["count"] > MAX_POINTS,
+        "track_omitted": False,
         "track": track,
-        "stops": detect_trip_stops(trip) if track else [],
+        "stops": stops,
+        "gps_audit": gps_audit,
+        "gps_gaps": detect_trip_gaps(trip),
+        "stop_detection": {
+            "version": STOP_DETECTION_VERSION,
+            "minimum_seconds": 600,
+            "maximum_sample_gap_seconds": 60,
+            "maximum_accuracy_m": 40,
+            "radius_m": 40,
+        },
         "photo_names": {
             "start": trip.start_odometer_photo.name or "",
             "end": trip.end_odometer_photo.name or "",

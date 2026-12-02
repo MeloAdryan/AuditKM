@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -249,16 +250,17 @@ internal fun DriverSession.authenticatedRequest(
     path: String,
     method: String? = null,
     body: (() -> JSONObject)? = null
-): JSONObject {
+): JSONObject = synchronized(this) {
+    check(!closed) { "Sessão encerrada. Entre novamente para enviar os pontos salvos." }
+    // O mesmo corpo sera reenviado apos a renovacao, mantendo os point_id.
+    val payload = body?.invoke()
     try {
-        return requestJson(path, credentials = body?.invoke(), accessToken = accessToken, httpMethod = method)
+        return@synchronized requestJson(path, credentials = payload, accessToken = accessToken, httpMethod = method)
     } catch (failure: ApiFailure) {
         if (failure.status != 401) throw failure
     }
-
     renewTokens()
-
-    return requestJson(path, credentials = body?.invoke(), accessToken = accessToken, httpMethod = method)
+    requestJson(path, credentials = payload, accessToken = accessToken, httpMethod = method)
 }
 
 private fun DriverSession.renewTokens() {
@@ -266,15 +268,19 @@ private fun DriverSession.renewTokens() {
         "/api/auth/refresh/",
         credentials = JSONObject().put("refresh", refreshToken)
     )
-    accessToken = renewed.getString("access")
-    refreshToken = renewed.getString("refresh")
+    val newAccess = renewed.getString("access")
+    // Alguns servidores renovam apenas o access, sem rotacionar o refresh.
+    val newRefresh = renewed.optString("refresh").ifBlank { refreshToken }
+    accessToken = newAccess
+    refreshToken = newRefresh
     sessionStore?.save(this)
 }
 
-private fun DriverSession.loadTrips(page: Int): MobileTripPage {
+private fun DriverSession.loadTrips(context: Context, page: Int): MobileTripPage {
     val response = authenticatedRequest("/api/trips/?page=$page")
     val rows = response.getJSONArray("results")
     val trips = List(rows.length()) { index -> rows.getJSONObject(index).toMobileTrip() }
+    runCatching { TripRecoveryStore.saveTrips(context, username, trips) }
     return MobileTripPage(trips, !response.isNull("next"))
 }
 
@@ -333,6 +339,34 @@ private fun OdometerAction(
     var vehicleError by remember { mutableStateOf("") }
     var vehiclesExpanded by remember { mutableStateOf(false) }
     var vehicleRevision by remember { mutableIntStateOf(0) }
+    var draftLoaded by remember(trip.id, starting) { mutableStateOf(false) }
+    var draftNotice by remember(trip.id, starting) { mutableStateOf("Recuperando rascunho…") }
+    var recoveredPhoto by remember(trip.id, starting) { mutableStateOf(false) }
+    var cameraPath by rememberSaveable(trip.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(trip.id, starting) {
+        try {
+            val draft = withContext(Dispatchers.IO) { OdometerDraftStore.load(context, session.username, trip.id, starting) }
+            if (draft != null) { kilometers = draft.kilometers; vehicleId = draft.vehicleId }
+            photoPath = draft?.photo?.absolutePath
+            captured = draft?.photo != null
+            recoveredPhoto = captured
+            draftLoaded = true
+            draftNotice = if (draft == null) "Preencha os dados para salvar o rascunho." else "Rascunho recuperado do celular. Confira foto e quilometragem."
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { draftNotice = "Nao foi possivel recuperar o rascunho. Os dados existentes foram preservados." }
+    }
+    LaunchedEffect(trip.id, starting, draftLoaded) {
+        if (!draftLoaded) return@LaunchedEffect
+        snapshotFlow { kilometers to vehicleId }.collect { (km, vehicle) ->
+            try {
+                withContext(Dispatchers.IO) { OdometerDraftStore.update(context, session.username, trip.id, starting, km, vehicle) }
+                if (kilometers == km && vehicleId == vehicle) draftNotice = "Rascunho salvo no celular. Ainda nao e confirmacao de viagem."
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { draftNotice = "Nao foi possivel salvar o rascunho. Mantenha a tela aberta e tente novamente." }
+        }
+    }
+
 
     LaunchedEffect(trip.id, starting, vehicleRevision) {
         if (starting) {
@@ -357,17 +391,30 @@ private fun OdometerAction(
     val camera = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture()
     ) { success ->
-        val file = photoPath?.let(::File)
-        captured = success && file != null && file.isFile && file.length() > 0
-        if (!captured) {
-            file?.delete()
-            photoPath = null
-            error = "A foto não foi registrada. Tente novamente."
+        val candidate = cameraPath?.let(::File)
+        cameraPath = null
+        if (success && candidate != null && candidate.isFile && candidate.length() > 0) {
+            saving = true; onBusy(true)
+            scope.launch {
+                try {
+                    val stored = withContext(Dispatchers.IO) {
+                        OdometerDraftStore.capture(context, session.username, trip.id, starting, candidate, kilometers, vehicleId)
+                    }
+                    photoPath = stored.absolutePath; captured = true; recoveredPhoto = false
+                    draftNotice = "Foto e rascunho salvos no celular."
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) { error = failure.message ?: "Nao foi possivel guardar a foto. Tente novamente." }
+                finally { candidate.delete(); saving = false; onBusy(false) }
+            }
+        } else {
+            candidate?.delete()
+            error = if (captured) "Nova foto cancelada. A foto anterior foi mantida." else "A foto nao foi registrada. Tente novamente."
         }
     }
 
     HorizontalDivider()
     TripRouteCard(trip)
+    if (recoveredPhoto) Text("Foto recuperada do rascunho. Confira se corresponde ao hodômetro atual e refaça se necessário.", color = SecondaryText)
     if (starting) {
         Text("Veículo da viagem", color = Navy, fontWeight = FontWeight.SemiBold)
         when {
@@ -380,7 +427,7 @@ private fun OdometerAction(
             else -> Box {
                 OutlinedButton(
                     onClick = { vehiclesExpanded = true },
-                    enabled = !saving,
+                    enabled = !saving && draftLoaded,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy)
                 ) { Text(selectedVehicle?.label ?: "Escolher veículo") }
@@ -409,7 +456,7 @@ private fun OdometerAction(
     )
 
     OutlinedButton(
-        enabled = !saving,
+        enabled = !saving && draftLoaded,
         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy),
         onClick = {
@@ -417,11 +464,9 @@ private fun OdometerAction(
             try {
                 val directory = File(context.cacheDir, "odometer")
                 directory.mkdirs()
-                photoPath?.let(::File)?.delete()
-                captured = false
-
+                cameraPath?.let(::File)?.delete()
                 val file = File.createTempFile("odometer-", ".jpg", directory)
-                photoPath = file.absolutePath
+                cameraPath = file.absolutePath
 
                 val uri = FileProvider.getUriForFile(
                     context,
@@ -430,8 +475,8 @@ private fun OdometerAction(
                 )
                 camera.launch(uri)
             } catch (_: Exception) {
-                photoPath?.let(::File)?.delete()
-                photoPath = null
+                cameraPath?.let(::File)?.delete()
+                cameraPath = null
                 error = "Não foi possível abrir a câmera."
             }
         }
@@ -443,21 +488,22 @@ private fun OdometerAction(
     )
     OutlinedTextField(
         value = kilometers,
-        onValueChange = { kilometers = it.filter { char -> char in '0'..'9' } },
+        onValueChange = { kilometers = it.filter { char -> char in '0'..'9' }.take(20); draftNotice = "Salvando rascunho…" },
         label = { Text(if (starting) "Quilometragem atual" else "Quilometragem final") },
         suffix = { Text("km") },
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-        enabled = !saving,
+        enabled = !saving && draftLoaded,
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
     )
     if (!starting) {
         trip.startKm?.let { Text("Hodômetro inicial: ${formatKilometers(it)}", color = SecondaryText) }
     }
+    Text(draftNotice, color = SecondaryText)
     if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
 
     Button(
-        enabled = !saving && captured && kilometers.isNotEmpty() &&
+        enabled = !saving && draftLoaded && captured && kilometers.isNotEmpty() &&
             (!starting || selectedVehicle != null),
         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
         colors = ButtonDefaults.buttonColors(containerColor = Navy),
@@ -499,7 +545,8 @@ private fun OdometerAction(
                                     else TripFinishQueue.submit(context.applicationContext, session, trip, km, file)
                                 }
                             }
-                            file.delete()
+                            draftLoaded = false
+                            withContext(Dispatchers.IO) { runCatching { OdometerDraftStore.clear(context, session.username, trip.id, starting) } }
                             if (starting) {
                                 try {
                                     TripLocationService.pendingSession = session
@@ -523,7 +570,7 @@ private fun OdometerAction(
                 }
             }
         }
-    ) { Text(if (saving) "Enviando…" else action) }
+    ) { Text(if (saving) "Salvando e verificando envio…" else action) }
 }
 
 private fun formatKilometers(value: Long): String {
@@ -599,7 +646,17 @@ internal fun DriverSession.submitOdometer(
         renewTokens()
         send()
     }
-    return result.toMobileTrip()
+    val updated = result.toMobileTrip()
+    check(updated.id == tripId && updated.status == (if (starting) "IN_PROGRESS" else "COMPLETED")) {
+        "A API nao confirmou a situacao esperada. Os dados locais foram preservados."
+    }
+    if (!starting) {
+        check(updated.endKm == kilometers)
+        if (operationId != null) check(result.optString("finish_operation_id") == operationId) {
+            "Comprovante da API ausente ou divergente. Atualize o backend e reenvie os dados salvos."
+        }
+    }
+    return updated
 }
 
 
@@ -660,9 +717,11 @@ private fun TrackingControls(session: DriverSession, tripId: Int) {
     }
     HorizontalDivider()
     Text("Coleta GPS", color = Navy, fontWeight = FontWeight.Bold)
+    TrackingStatusPanel(tripId, tracking)
 
     when {
         tracking.tripId == tripId -> {
+            LiveTripMap(tracking)
             Text("Coleta ativa · ${tracking.count} pontos salvos no celular", color = DarkTeal)
             Text("Pontos confirmados pela API nesta coleta: ${tracking.confirmedCount}")
             if (tracking.syncError.isNotEmpty()) {
@@ -767,7 +826,7 @@ private fun TripPointSync(
                     message = if (count == 0) {
                         "Nenhum ponto pendente neste celular."
                     } else {
-                        "$count pontos confirmados pela API. Atualize o percurso no painel web."
+                        "$count pontos confirmados pelo servidor."
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -838,8 +897,39 @@ private fun DriverTripsScreen(
     val scope = rememberCoroutineScope()
 
     val applicationContext = LocalContext.current.applicationContext
+    var recoveryNotice by remember { mutableStateOf("") }
+    var recoveryLoaded by remember { mutableStateOf(false) }
+    var accessDenied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(session.username) {
+        try {
+            val saved = withContext(Dispatchers.IO) { TripRecoveryStore.trips(applicationContext, session.username) }
+            if (selected == null && !accessDenied) {
+                val stored = saved.trips.firstOrNull { it.id == saved.selectedId }
+                val candidate = result?.trips?.firstOrNull { it.id == saved.selectedId } ?: stored
+                if (candidate != null && candidate.status in setOf("IN_PROGRESS", "FINISH_PENDING")) {
+                    selected = withContext(Dispatchers.IO) { TripFinishQueue.overlay(applicationContext, session.username, candidate) }
+                }
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { recoveryNotice = "Não foi possível recuperar a tela anterior. Os pontos GPS continuam na fila separada." }
+        finally { recoveryLoaded = true }
+    }
+
+    LaunchedEffect(session.username, selected, recoveryLoaded) {
+        if (!recoveryLoaded) return@LaunchedEffect
+        val current = selected
+        try {
+            withContext(Dispatchers.IO) {
+                if (current != null) TripRecoveryStore.saveTrips(applicationContext, session.username, listOf(current))
+                TripRecoveryStore.select(applicationContext, session.username, current?.id)
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { recoveryNotice = "Não foi possível salvar a recuperação desta tela. Os pontos GPS continuam na fila separada." }
+    }
 
     LaunchedEffect(session) {
+        FinishSyncJobService.scheduleRecovery(applicationContext)
         while (true) {
             if (TripLocationService.state.value.tripId == null && !signingOut) {
                 withContext(Dispatchers.IO) {
@@ -857,8 +947,8 @@ private fun DriverTripsScreen(
                 val pending = withContext(Dispatchers.IO) { TripFinishQueue.pendingTrips(applicationContext, session.username) }
                 val shown = selected
                 if (shown?.status == "FINISH_PENDING" && pending.none { it.id == shown.id }) {
-                    selected = shown.copy(status = "COMPLETED")
-                    revision += 1
+                    val confirmed = withContext(Dispatchers.IO) { TripFinishQueue.confirmed(applicationContext, session.username, shown.id) }
+                    if (confirmed != null) { selected = confirmed; revision += 1 }
                 }
             }
             delay(30_000L)
@@ -869,16 +959,37 @@ private fun DriverTripsScreen(
         try {
             result = withContext(Dispatchers.IO) {
                 synchronized(session) {
-                    val remote = session.loadTrips(page)
+                    val remote = session.loadTrips(applicationContext, page)
                     remote.copy(trips = remote.trips.map { TripFinishQueue.overlay(applicationContext, session.username, it) })
                 }
             }
+            accessDenied = false
+            recoveryNotice = ""
+            error = ""
+            val refreshed = result?.trips?.firstOrNull { it.id == selected?.id }
+            if (refreshed != null && !savingOdometer && !openingFinishForm) selected = refreshed
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             error = failure.message ?: "Não foi possível carregar as viagens."
             val pending = withContext(Dispatchers.IO) { TripFinishQueue.pendingTrips(applicationContext, session.username) }
-            if (pending.isNotEmpty()) result = MobileTripPage(pending, false)
+            accessDenied = failure is ApiFailure && failure.status in setOf(401, 403)
+            if (accessDenied) {
+                selected = null
+                result = null
+                recoveryNotice = "Entre novamente para confirmar o acesso. Os dados locais foram preservados."
+            } else {
+                val cached = withContext(Dispatchers.IO) {
+                    runCatching { TripRecoveryStore.trips(applicationContext, session.username).trips }.getOrDefault(emptyList())
+                }
+                val recovered = withContext(Dispatchers.IO) {
+                    (pending + cached).distinctBy { it.id }.map { TripFinishQueue.overlay(applicationContext, session.username, it) }
+                }
+                if (recovered.isNotEmpty()) {
+                    result = MobileTripPage(recovered, false)
+                    recoveryNotice = "Dados locais recuperados. A situação da viagem pode ter mudado no servidor. Use Atualizar quando houver conexão."
+                }
+            }
         } finally {
             loading = false
         }
@@ -914,6 +1025,7 @@ private fun DriverTripsScreen(
             fontWeight = FontWeight.Bold
         )
         Text(session.username, color = SecondaryText)
+        if (recoveryNotice.isNotBlank()) Text(recoveryNotice, color = SecondaryText)
 
         val trip = selected
         if (trip != null) {
@@ -925,6 +1037,8 @@ private fun DriverTripsScreen(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy)
             ) { Text(if (openingFinishForm) "Voltar à viagem" else "Voltar às minhas viagens") }
 
+            OutlinedButton(enabled = !loading && !savingOdometer && !syncingPoints,
+                onClick = { refresh(page) }) { Text("Atualizar viagem") }
             Column(
                 modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -946,6 +1060,7 @@ private fun DriverTripsScreen(
                     Text("Viagem #${trip.id}", fontWeight = FontWeight.Bold)
                     Text(trip.statusLabel(), color = DarkTeal)
                     TripRouteCard(trip)
+                    if (trip.status == "IN_PROGRESS") RecoveredTripPanel(session.username, trip.id)
                     if (trip.status == "COMPLETED" || trip.status == "FINISH_PENDING") {
                         val start = trip.startKm
                         val end = trip.endKm
@@ -957,6 +1072,7 @@ private fun DriverTripsScreen(
                     Text("Hodômetro inicial: ${trip.startKm?.let { "$it km" } ?: "Não informado"}")
                     Text("Hodômetro final: ${trip.endKm?.let { "$it km" } ?: "Não informado"}")
                     if (trip.notes.isNotBlank()) Text("Observações: ${trip.notes}")
+                    if (trip.status in setOf("FINISH_PENDING", "COMPLETED")) FinishReceiptPanel(session.username, trip.id)
                     if (trip.status == "FINISH_PENDING") {
                         Text("A foto e a quilometragem estão salvas. A confirmação no servidor será feita quando houver conexão.", color = DarkTeal)
                         var finishNotice by remember(trip.id) { mutableStateOf("") }

@@ -130,69 +130,64 @@ private fun csvCell(value: String): String {
 }
 
 @Composable
-internal fun AdminPdfExport(report: JSONObject, tripId: Int) {
+internal fun AdminPdfExport(session: DriverSession, report: JSONObject, tripId: Int) {
     val context = LocalContext.current
     var message by remember { mutableStateOf("") }
+    var exporting by remember { mutableStateOf(false) }
+    var requested by remember { mutableStateOf<JSONObject?>(null) }
+    var requestedTrip by remember { mutableIntStateOf(tripId) }
     val scope = rememberCoroutineScope()
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
-        if (uri != null) scope.launch {
+        val selected = requested
+        val selectedTrip = requestedTrip
+        if (uri != null && selected != null) scope.launch {
+            exporting = true
+            message = "Obtendo fotos protegidas e montando o documento…"
             try {
-                withContext(Dispatchers.IO) {
-                    val snapshot = report.getJSONObject("snapshot")
-                    val comparison = snapshot.optJSONObject("comparison") ?: JSONObject()
-                    val document = PdfDocument()
+                val result = withContext(Dispatchers.IO) {
+                    val images = linkedMapOf<String, Bitmap>()
+                    val errors = linkedMapOf<String, String>()
+                    val temporary = java.io.File.createTempFile("auditkm-report-", ".pdf", context.cacheDir)
                     try {
-                        val lines = listOf(
-                            "AuditKM - Relatório de auditoria",
-                            "Viagem #$tripId - Versão ${report.getInt("version")}",
-                            "Origem: ${snapshot.auditText("origin")}",
-                            "Destino: ${snapshot.auditText("destination")}",
-                            "Motorista: ${snapshot.auditText("driver")}",
-                            "Veículo: ${snapshot.auditText("vehicle_plate")}",
-                            "Início: ${auditTime(snapshot.optString("started_at"))}",
-                            "Final: ${auditTime(snapshot.optString("ended_at"))}",
-                            "Distância pelo hodômetro: ${auditKm(snapshot.auditNumber("odometer_km"))}",
-                            "Distância GPS: ${auditKm(comparison.auditNumber("gps_km"))}",
-                            "Situação da comparação: ${comparison.auditText("status")}",
-                            "Pontos recebidos: ${report.optInt("received_points")}",
-                            "Gerado em: ${auditTime(report.optString("generated_at"))}",
-                            "Justificativa: ${report.auditText("justification")}",
-                            "Relatório resumido. Mapa, fotos e histórico completos no aplicativo."
-                        )
-                        val paint = Paint().apply { textSize = 12f; color = android.graphics.Color.rgb(16, 43, 73) }
-                        var number = 1
-                        var page = document.startPage(PdfDocument.PageInfo.Builder(595, 842, number).create())
-                        var y = 44f
-                        lines.forEach { line ->
-                            var remaining = line.replace('\n', ' ').replace('\r', ' ')
-                            while (remaining.isNotEmpty()) {
-                                if (y > 792f) {
-                                    document.finishPage(page)
-                                    number += 1
-                                    page = document.startPage(PdfDocument.PageInfo.Builder(595, 842, number).create())
-                                    y = 44f
-                                }
-                                val count = paint.breakText(remaining, true, 515f, null).coerceAtLeast(1)
-                                page.canvas.drawText(remaining.take(count), 40f, y, paint)
-                                remaining = remaining.drop(count)
-                                y += 18f
+                        synchronized(session) {
+                            check(!session.closed) { "Entre novamente para exportar as evidências." }
+                            for (stage in listOf("start", "end")) {
+                                try {
+                                    val image = session.adminPhoto("/api/trips/$selectedTrip/audit-reports/${selected.getInt("version")}/photos/$stage/")
+                                    if (image != null) images[stage] = image
+                                    else errors[stage] = "A foto não pôde ser decodificada nesta exportação."
+                                } catch (cancelled: CancellationException) { throw cancelled }
+                                catch (failure: ApiFailure) {
+                                    if (failure.status == 401 || failure.status == 403) throw failure
+                                    errors[stage] = "Foto indisponível nesta exportação (HTTP ${failure.status})."
+                                } catch (_: Exception) { errors[stage] = "Não foi possível obter esta foto. Confira a conexão e tente exportar novamente." }
                             }
-                            y += 6f
                         }
-                        document.finishPage(page)
-                        requireNotNull(context.contentResolver.openOutputStream(uri)).use(document::writeTo)
+                        val pages = AuditPdfWriter.write(selected, selectedTrip, images, errors, temporary)
+                        check(temporary.length() > 0)
+                        requireNotNull(context.contentResolver.openOutputStream(uri)).use { output ->
+                            temporary.inputStream().use { input -> input.copyTo(output) }
+                        }
+                        pages to errors.size
                     } finally {
-                        document.close()
+                        images.values.forEach { it.recycle() }
+                        temporary.delete()
                     }
                 }
-                message = "PDF resumido salvo."
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                message = failure.message ?: "Não foi possível salvar o PDF."
-            }
+                message = if (result.second == 0) "PDF salvo com ${result.first} páginas, fotos e croqui do percurso."
+                    else "PDF salvo com ${result.first} páginas e ${result.second} aviso(s) de fotos indisponíveis. Confira o documento."
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (failure: Exception) { message = failure.message ?: "Não foi possível salvar o PDF." }
+            finally { exporting = false; requested = null }
+        } else {
+            if (uri != null) message = "A seleção foi interrompida. Abra a versão desejada e exporte novamente."
+            requested = null
         }
     }
-    OutlinedButton(onClick = { launcher.launch("AuditKM-viagem-$tripId-v${report.optInt("version")}.pdf") }) { Text("Exportar PDF resumido") }
+    OutlinedButton(enabled = !exporting, onClick = {
+        requested = JSONObject(report.toString())
+        requestedTrip = tripId
+        launcher.launch("AuditKM-viagem-$tripId-v${report.optInt("version")}.pdf")
+    }) { Text(if (exporting) "Preparando PDF…" else "Exportar relatório PDF") }
     if (message.isNotBlank()) Text(message)
 }

@@ -7,7 +7,48 @@ import java.io.File
 import java.time.Instant
 import java.util.UUID
 
+internal data class FinishReceipt(val confirmedAt: Instant?, val lastError: String)
+
 internal object TripFinishQueue {
+    private fun hash(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { stream ->
+            val buffer = ByteArray(8192)
+            var count = stream.read(buffer)
+            while (count != -1) { digest.update(buffer, 0, count); count = stream.read(buffer) }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+    @Synchronized
+    fun receipt(context: Context, username: String, tripId: Int): FinishReceipt? {
+        val value = read(context, username, tripId) ?: return null
+        return FinishReceipt(value.optString("confirmed_at").takeIf { it.isNotBlank() }?.let(Instant::parse), value.optString("last_error"))
+    }
+    @Synchronized
+    fun confirmed(context: Context, username: String, tripId: Int): MobileTrip? =
+        read(context, username, tripId)?.takeIf { it.optString("state") == "CONFIRMED" }?.getJSONObject("trip")?.toMobileTrip()
+
+    @Synchronized
+    internal fun recordConfirmation(context: Context, username: String, tripId: Int, result: MobileTrip) {
+        val value = requireNotNull(read(context, username, tripId))
+        check(result.id == tripId && result.status == "COMPLETED" && result.endKm == value.getLong("km")) {
+            "A API nao confirmou os dados esperados. A finalizacao permanece no celular."
+        }
+        if (value.optString("state") == "CONFIRMED") return
+        val stored = value.getJSONObject("trip")
+        stored.put("status", result.status).put("end_km", result.endKm ?: JSONObject.NULL)
+        value.put("state", "CONFIRMED").put("confirmed_at", Instant.now().toString()).put("last_error", "")
+        save(context, username, tripId, value)
+        // O comprovante ja esta persistido antes de liberar a copia de envio.
+        File(directory(context, username), "$tripId.jpg").delete()
+        runCatching { TripRecoveryStore.saveTrips(context, username, listOf(result)) }
+    }
+    fun enqueue(context: Context, session: DriverSession, trip: MobileTrip, km: Long, photo: File, schedule: Boolean = true): MobileTrip {
+        prepare(context, session, trip, km, photo, schedule)
+        runCatching { OdometerDraftStore.clear(context, session.username, trip.id, false) }
+        return requireNotNull(read(context, session.username, trip.id)).getJSONObject("trip").toMobileTrip()
+    }
+
     private fun directory(context: Context, username: String): File {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(username.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -44,8 +85,13 @@ internal object TripFinishQueue {
     }
 
     @Synchronized
-    private fun prepare(context: Context, session: DriverSession, trip: MobileTrip, km: Long, photo: File) {
-        if (read(context, session.username, trip.id) != null) return
+    private fun prepare(context: Context, session: DriverSession, trip: MobileTrip, km: Long, photo: File, schedule: Boolean) {
+        read(context, session.username, trip.id)?.let {
+            check(it.getLong("km") == km) { "Ja existe uma finalizacao salva com outra quilometragem. Preserve os dados e revise antes de reenviar." }
+            return
+        }
+        check(km >= 0 && (trip.startKm == null || km >= trip.startKm))
+        check(photo.isFile && photo.length() in 1..(10L * 1024 * 1024)) { "A foto da finalizacao nao esta disponivel." }
         val folder = directory(context, session.username)
         check(folder.isDirectory || folder.mkdirs())
         val storedPhoto = AtomicFile(File(folder, "${trip.id}.jpg"))
@@ -58,6 +104,8 @@ internal object TripFinishQueue {
             throw failure
         }
         val data = JSONObject()
+            .put("state", "PENDING")
+            .put("photo_sha256", hash(storedPhoto.baseFile))
             .put("operation_id", UUID.randomUUID().toString())
             .put("captured_at", Instant.now().toString())
             .put("km", km)
@@ -66,11 +114,11 @@ internal object TripFinishQueue {
                 .put("vehicle_plate", trip.plate).put("status", "FINISH_PENDING")
                 .put("notes", trip.notes).put("start_km", trip.startKm ?: JSONObject.NULL).put("end_km", km))
         save(context, session.username, trip.id, data)
-        FinishSyncJobService.schedule(context)
+        if (schedule) runCatching { FinishSyncJobService.schedule(context) }
     }
 
     fun submit(context: Context, session: DriverSession, trip: MobileTrip, km: Long, photo: File): MobileTrip {
-        prepare(context, session, trip, km, photo)
+        enqueue(context, session, trip, km, photo)
         return try {
             sendOne(context, session, trip.id)
         } catch (failure: Exception) {
@@ -85,15 +133,19 @@ internal object TripFinishQueue {
         check(!session.closed && !Thread.currentThread().isInterrupted) { "Entre novamente para sincronizar a finalização." }
         val pending = read(context, session.username, tripId)
             ?: return@synchronized session.authenticatedRequest("/api/trips/$tripId/").toMobileTrip()
+        if (pending.optString("state") == "CONFIRMED") return@synchronized pending.getJSONObject("trip").toMobileTrip()
         val photo = File(directory(context, session.username), "$tripId.jpg")
+        try { AtomicFile(photo).openRead().use { } } // Recupera .bak antes da verificacao.
+        catch (_: java.io.FileNotFoundException) { error("A foto da finalizacao nao foi encontrada. Os demais dados foram preservados.") }
+        val expectedHash = pending.optString("photo_sha256")
+        check(expectedHash.isBlank() || expectedHash == hash(photo)) { "A copia local da foto foi alterada. Os dados foram preservados para revisao." }
         check(photo.isFile && photo.length() > 0) { "A foto da finalização não foi encontrada." }
         val result = session.submitOdometer(
             tripId, false, pending.getLong("km"), photo, null,
             operationId = pending.getString("operation_id"),
             capturedAt = pending.getString("captured_at")
         )
-        entry(context, session.username, tripId).delete()
-        photo.delete()
+        recordConfirmation(context, session.username, tripId, result)
         result
     }
 
@@ -116,7 +168,7 @@ internal object TripFinishQueue {
         directory(context, username).listFiles().orEmpty()
             .mapNotNull { Regex("(\\d+)\\.json(?:\\.bak)?").matchEntire(it.name)?.groupValues?.get(1)?.toIntOrNull() }
             .distinct()
-            .mapNotNull { read(context, username, it)?.getJSONObject("trip")?.toMobileTrip() }
+            .mapNotNull { read(context, username, it)?.takeUnless { value -> value.optString("state") == "CONFIRMED" }?.getJSONObject("trip")?.toMobileTrip() }
 
     fun overlay(context: Context, username: String, trip: MobileTrip): MobileTrip =
         read(context, username, trip.id)?.getJSONObject("trip")?.toMobileTrip() ?: trip

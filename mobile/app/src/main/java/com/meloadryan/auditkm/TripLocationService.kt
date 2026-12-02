@@ -30,6 +30,8 @@ import org.json.JSONObject
 
 internal data class TrackingState(
     val tripId: Int? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
     val count: Int = 0,
     val lastRecordedAt: Instant? = null,
     val provider: String? = null,
@@ -113,6 +115,7 @@ class TripLocationService : Service() {
             var hasSaved = false
 
             check(session != null) { "Entre novamente antes de iniciar a coleta." }
+            FinishSyncJobService.scheduleRecovery(applicationContext)
             activeTrip = tripId
             state.value = TrackingState(tripId = tripId)
             val callback = object : LocationListener {
@@ -133,6 +136,14 @@ class TripLocationService : Service() {
                             .put("recorded_at", recordedAt.toString())
 
                         TripPointQueue.append(this@TripLocationService, tripId, point)
+                        // Falha no cache de tela nao invalida um ponto ja salvo na fila.
+                        runCatching { TripRecoveryStore.savePosition(this@TripLocationService, session.username, tripId, point) }
+                            .onFailure { main.post {
+                                if (activeTrip == tripId) state.value = state.value.copy(
+                                    error = "Ponto salvo na fila. Não foi possível guardar a posição para reabrir a tela."
+                                )
+                            } }
+
                         hasSaved = true
                         lastSavedNanos = positionNanos
                         main.post {
@@ -141,6 +152,8 @@ class TripLocationService : Service() {
                                 state.value = current.copy(
                                     count = current.count + 1,
                                     lastRecordedAt = recordedAt,
+                                    latitude = location.latitude,
+                                    longitude = location.longitude,
                                     provider = location.provider,
                                     accuracyMeters = location.accuracy.takeIf { location.hasAccuracy() }
                                 )

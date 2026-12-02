@@ -15,10 +15,10 @@ internal object DriverSessionRegistry {
 
 class FinishSyncJobService : JobService() {
     private val executor = Executors.newSingleThreadExecutor()
-    private var task: Future<*>? = null
+    private val tasks = java.util.concurrent.ConcurrentHashMap<Int, Future<*>>()
 
     override fun onStartJob(params: JobParameters): Boolean {
-        task = executor.submit {
+        tasks[params.jobId] = executor.submit {
             var retry = false
             try {
                 val session = DriverSessionRegistry.current?.takeUnless { it.closed }
@@ -50,18 +50,36 @@ class FinishSyncJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        task?.cancel(true)
+        tasks.remove(params.jobId)?.cancel(true)
         return true
     }
 
     override fun onDestroy() {
-        task?.cancel(true)
+        tasks.values.forEach { it.cancel(true) }
+        tasks.clear()
         executor.shutdownNow()
         super.onDestroy()
     }
 
     companion object {
         private const val JOB_ID = 84110
+        private const val RECOVERY_JOB_ID = 84111
+
+        /** Reenvia a fila persistida; nao reinicia a captura de localizacao. */
+        fun scheduleRecovery(context: Context) {
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+            if (scheduler.getPendingJob(RECOVERY_JOB_ID) != null) return
+            val job = JobInfo.Builder(RECOVERY_JOB_ID, ComponentName(context, FinishSyncJobService::class.java))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
+                .setPeriodic(15 * 60 * 1000L)
+                .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                .build()
+            if (scheduler.schedule(job) != JobScheduler.RESULT_SUCCESS) {
+                android.util.Log.w("AuditKM", "Nao foi possivel agendar a recuperacao GPS")
+            }
+        }
+
 
         fun schedule(context: Context) {
             val job = JobInfo.Builder(JOB_ID, ComponentName(context, FinishSyncJobService::class.java))
@@ -73,7 +91,10 @@ class FinishSyncJobService : JobService() {
         }
 
         fun cancel(context: Context) {
-            context.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)
+            context.getSystemService(JobScheduler::class.java)?.let { scheduler ->
+                scheduler.cancel(JOB_ID)
+                scheduler.cancel(RECOVERY_JOB_ID)
+            }
         }
     }
 }

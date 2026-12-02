@@ -528,6 +528,7 @@ private fun AdminReport(session: DriverSession, tripId: Int, onBack: () -> Unit)
             val snapshot = current.getJSONObject("snapshot")
             val comparison = snapshot.optJSONObject("comparison") ?: JSONObject()
             val stops = snapshot.optJSONArray("stops")?.auditObjects().orEmpty()
+            val gpsGaps = snapshot.optJSONArray("gps_gaps")?.auditObjects().orEmpty()
             item { AdminCard {
                 Text("Viagem #$tripId", fontSize = 27.sp, fontWeight = FontWeight.Bold)
                 AdminBadge(comparisonLabel(current))
@@ -536,13 +537,14 @@ private fun AdminReport(session: DriverSession, tripId: Int, onBack: () -> Unit)
                 Text("Veículo · ${snapshot.auditText("vehicle_plate")}")
                 Text("Concluída em ${auditTime(snapshot.optString("ended_at"))}")
                 Text("Relatório gerado em ${auditTime(current.optString("generated_at"))}", color = AdminMuted)
-                AdminPdfExport(current, tripId)
+                AdminPdfExport(session, current, tripId)
             } }
             if (current.optBoolean("has_new_points")) item { AdminCard { Text("Chegaram pontos novos. Gere outra versão para atualizar a análise.", color = AdminAmber) } }
             item { AdminMetrics(snapshot, comparison, stops) }
             item { AdminCard {
                 Text("Mapa do percurso", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 if (snapshot.optBoolean("track_omitted")) Text("O percurso excede o limite desta versão do relatório.")
+                Text("Pontos preservados nesta versão · ${snapshot.optJSONArray("track")?.length() ?: 0}", color = AdminMuted)
                 AdminTrack(snapshot)
             } }
             item { AdminCard {
@@ -552,7 +554,7 @@ private fun AdminReport(session: DriverSession, tripId: Int, onBack: () -> Unit)
                     "Início da viagem" to snapshot.optString("started_at"), "Saída da origem" to progress.optString("departed_at"),
                     "Chegada ao destino" to progress.optString("arrived_at"), "Retorno à origem" to progress.optString("returned_at"),
                     "Viagem finalizada" to snapshot.optString("ended_at")
-                ) + stops.map { "${stopLabel(it)} · ${auditDuration(it.optLong("duration_seconds"))}" to it.optString("started_at") }
+                ) + stops.map { "${stopLabel(it)} · ${auditDuration(it.optLong("duration_seconds"))}" to it.optString("started_at") } + gpsGaps.map { "Lacuna de registros GPS · ${auditDuration(it.optLong("duration_seconds"))}" to it.optString("started_at") }
                 events.filter { runCatching { Instant.parse(it.second) }.isSuccess }.sortedBy { Instant.parse(it.second) }.forEach { (label, time) ->
                     Text(auditTime(time), color = AdminTeal); Text(label); HorizontalDivider()
                 }
@@ -575,11 +577,28 @@ private fun AdminReport(session: DriverSession, tripId: Int, onBack: () -> Unit)
             } }
             item { AdminCard {
                 Text("Paradas e permanências", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("Pelo menos 10 min, precisão até 40 m, raio de 40 m e intervalo máximo de 60 s entre amostras. A parada não encerra a viagem.", color = AdminMuted)
                 if (stops.isEmpty()) Text("Nenhuma permanência registrada nesta versão.")
                 stops.forEachIndexed { index, stop ->
                     Text("${index + 1} · ${stopLabel(stop)}", fontWeight = FontWeight.Bold)
                     Text("${auditTime(stop.optString("started_at"))} – ${auditTime(stop.optString("ended_at"))}")
                     Text(auditDuration(stop.optLong("duration_seconds")), color = AdminAmber)
+                }
+            } }
+            item { AdminCard {
+                Text("Lacunas de registros GPS", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("Intervalos sem pontos recebidos. A causa não é determinada e esses intervalos não confirmam parada.", color = AdminMuted)
+                if (!snapshot.has("gps_gaps")) Text("Versão anterior a esta análise. Gere uma nova versão do relatório.")
+                else if (gpsGaps.isEmpty()) Text("Nenhum intervalo superior a 60 segundos nesta versão.")
+                gpsGaps.forEachIndexed { index, gap ->
+                    Text("${index + 1} · ${auditDuration(gap.optLong("duration_seconds"))}", fontWeight = FontWeight.Bold)
+                    Text("${auditTime(gap.optString("started_at"))} – ${auditTime(gap.optString("ended_at"))}")
+                    Text(when (gap.optString("kind")) {
+                        "BEFORE_FIRST_POINT" -> "Antes do primeiro ponto"
+                        "AFTER_LAST_POINT" -> "Depois do último ponto"
+                        "NO_POINTS" -> "Viagem sem pontos recebidos"
+                        else -> "Entre dois registros"
+                    }, color = AdminMuted)
                 }
             } }
             item { AdminCard {
@@ -593,12 +612,10 @@ private fun AdminReport(session: DriverSession, tripId: Int, onBack: () -> Unit)
                     val median = if (accuracy.size % 2 == 0) (accuracy[middle - 1] + accuracy[middle]) / 2 else accuracy[middle]
                     Text("Precisão mediana · ${String.format(Locale.forLanguageTag("pt-BR"), "%.1f", median)} m")
                 }
-                val gaps = snapshot.optJSONArray("track")?.auditObjects().orEmpty().zipWithNext().mapNotNull { (a, b) ->
-                    runCatching { Duration.between(Instant.parse(a.getString("recorded_at")), Instant.parse(b.getString("recorded_at"))).seconds }
-                        .getOrNull()?.takeIf { it > 60 }
-                }
-                Text("Intervalos entre pontos acima de 60 s · ${gaps.size}")
-                if (gaps.isNotEmpty()) Text("Tempo sem amostras nesses intervalos · ${auditDuration(gaps.sum())}")
+                if (snapshot.has("gps_gaps")) {
+                    Text("Lacunas superiores a 60 s · ${gpsGaps.size}")
+                    Text("Tempo nos intervalos sem registros · ${auditDuration(gpsGaps.sumOf { it.optLong("duration_seconds") })}")
+                } else Text("Análise de lacunas disponível ao gerar nova versão.")
                 Text("Pontos ainda no celular · desconhecido")
             } }
         } else if (!loading && error.isBlank()) item { Text("Nenhum relatório gerado. Gere a primeira versão abaixo.") }
@@ -722,7 +739,10 @@ private fun AdminTrack(snapshot: JSONObject) {
         cursor = cursor,
         showStops = showStops,
         showReference = showReference,
-        showDivergent = showDivergent
+        showDivergent = showDivergent,
+        stopLabels = snapshot.optJSONArray("stops")?.auditObjects().orEmpty().mapIndexed { index, stop ->
+            "${index + 1} · ${stopLabel(stop)} · ${auditDuration(stop.optLong("duration_seconds"))}"
+        }
     )
     if (track.size > 1) Slider(cursor.toFloat(), { playing = false; cursor = it.toInt() }, valueRange = 0f..track.lastIndex.toFloat())
     Text("Ponto ${cursor + 1} de ${track.size} · ${auditTime(track[cursor].timestamp?.toString())}", fontSize = 12.sp)

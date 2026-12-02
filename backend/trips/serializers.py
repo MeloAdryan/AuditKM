@@ -71,7 +71,8 @@ class TripSerializer(serializers.ModelSerializer):
             "traveled_km",
             "created_at",
             "updated_at",
-            "place_snapshot"
+            "place_snapshot",
+            "finish_operation_id"
         ]
 
         read_only_fields = [
@@ -83,7 +84,8 @@ class TripSerializer(serializers.ModelSerializer):
             "ended_at",
             "created_at",
             "updated_at",
-            "place_snapshot"
+            "place_snapshot",
+            "finish_operation_id"
         ]
 
     def validate(self, attrs):

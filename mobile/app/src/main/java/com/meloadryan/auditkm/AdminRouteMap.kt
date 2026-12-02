@@ -25,10 +25,11 @@ internal fun AdminStreetMap(
     cursor: Int,
     showStops: Boolean,
     showReference: Boolean,
-    showDivergent: Boolean
+    showDivergent: Boolean,
+    stopLabels: List<String> = emptyList()
 ) {
-    val html = remember(track, stops, reference, divergent) {
-        routeMapHtml(track, stops, reference, divergent)
+    val html = remember(track, stops, reference, divergent, stopLabels) {
+        routeMapHtml(track, stops, reference, divergent, stopLabels)
     }
     val render = rememberUpdatedState(
         JSONObject().put("cursor", cursor).put("stops", showStops)
@@ -82,11 +83,12 @@ private fun routeMapHtml(
     track: List<AuditPosition>,
     stops: List<AuditPosition>,
     reference: List<List<AuditPosition>>,
-    divergent: List<AuditPosition>
+    divergent: List<AuditPosition>,
+    stopLabels: List<String>
 ): String {
     val references = JSONArray().also { array -> reference.forEach { array.put(it.coordinates()) } }
     val data = JSONObject().put("track", track.coordinates()).put("stops", stops.coordinates())
-        .put("reference", references).put("divergent", divergent.coordinates())
+        .put("reference", references).put("divergent", divergent.coordinates()).put("stopLabels", JSONArray(stopLabels))
     return """
         <!doctype html><html lang="pt-BR"><head>
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -105,7 +107,8 @@ private fun routeMapHtml(
             return;
           }
           const data=$data;
-          const map=L.map('map',{scrollWheelZoom:false});
+          if(!data.track.length){message.textContent="Nenhum ponto GPS disponível nesta viagem.";return;}
+          const map=L.map('map',{scrollWheelZoom:false,preferCanvas:true});
           L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
             maxZoom:19,
             attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
@@ -118,12 +121,23 @@ private fun routeMapHtml(
           const stops=L.layerGroup().addTo(map);
           const deviations=L.layerGroup().addTo(map);
           const position=L.circleMarker(data.track[0].slice(0,2),{radius:8,color:'#ffffff',weight:2,fillColor:'#102b49',fillOpacity:1}).addTo(map);
+          let referencePath=[];
+          function flushReference(){
+            if(referencePath.length>1)L.polyline(referencePath.map(p=>p.slice(0,2)),{color:'#526b8d',weight:4,dashArray:'8 6'}).addTo(references);
+          }
           data.reference.forEach(function(segment){
-            if(segment.length>1)L.polyline(segment.map(p=>p.slice(0,2)),{color:'#526b8d',weight:4,dashArray:'8 6'}).addTo(references);
+            if(segment.length<2)return;
+            const previous=referencePath[referencePath.length-1],first=segment[0];
+            if(previous&&previous[0]===first[0]&&previous[1]===first[1]&&previous[2]===first[2]){
+              referencePath.push(...segment.slice(1));
+            }else{flushReference();referencePath=segment.slice();}
           });
+          flushReference();
           data.stops.forEach(function(point,index){
-            L.circleMarker(point.slice(0,2),{radius:8,color:'#ffffff',weight:2,fillColor:'#a4560c',fillOpacity:1})
-              .bindTooltip('Parada ou permanência '+(index+1)).addTo(stops);
+            const label=document.createElement('span');
+            label.textContent=data.stopLabels[index]||('Parada ou permanência '+(index+1));
+            L.marker(point.slice(0,2),{icon:L.divIcon({className:'stop-number',html:'<span style="display:block;width:24px;height:24px;line-height:24px;text-align:center;border-radius:50%;background:#a4560c;color:white;border:2px solid white;font-weight:bold">'+(index+1)+'</span>',iconSize:[28,28],iconAnchor:[14,14]})})
+              .bindTooltip(label).addTo(stops);
           });
           data.divergent.forEach(function(point){
             L.circleMarker(point.slice(0,2),{radius:4,color:'#a4560c',fillOpacity:1}).addTo(deviations);
@@ -132,20 +146,28 @@ private fun routeMapHtml(
           const bounds=L.latLngBounds(coordinates);
           if(bounds.isValid())map.fitBounds(bounds,{padding:[25,25],maxZoom:17});
           function toggle(layer,visible){if(visible){if(!map.hasLayer(layer))map.addLayer(layer)}else map.removeLayer(layer)}
+          let renderedIndex=0,activeSegment=[data.track[0].slice(0,2)],activeLine=null;
           window.auditRender=function(options){
             const index=Math.max(0,Math.min(data.track.length-1,options.cursor));
-            received.clearLayers();
-            let segment=[data.track[0].slice(0,2)];
-            function flush(){
-              if(segment.length>1)L.polyline(segment,{color:'#087a72',weight:4}).addTo(received);
+            if(index<renderedIndex){
+              received.clearLayers();renderedIndex=0;
+              activeSegment=[data.track[0].slice(0,2)];activeLine=null;
             }
-            for(let i=1;i<=index;i++){
+            for(let i=renderedIndex+1;i<=index;i++){
               const a=data.track[i-1],b=data.track[i];
               const gap=a[2]!==null&&b[2]!==null?b[2]-a[2]:0;
-              if(gap>0&&gap<=60000){segment.push(b.slice(0,2))}
-              else{flush();segment=[b.slice(0,2)]}
+              if(gap>0&&gap<=60000){activeSegment.push(b.slice(0,2));}
+              else{
+                if(activeLine)activeLine.setLatLngs(activeSegment);
+                else if(activeSegment.length>1)L.polyline(activeSegment,{color:'#087a72',weight:4}).addTo(received);
+                activeSegment=[b.slice(0,2)];activeLine=null;
+              }
             }
-            flush();
+            if(index!==renderedIndex&&activeSegment.length>1){
+              if(activeLine)activeLine.setLatLngs(activeSegment);
+              else activeLine=L.polyline(activeSegment,{color:'#087a72',weight:4}).addTo(received);
+            }
+            renderedIndex=index;
             position.setLatLng(data.track[index].slice(0,2));
             toggle(stops,options.stops);toggle(references,options.reference);toggle(deviations,options.divergent);
           };

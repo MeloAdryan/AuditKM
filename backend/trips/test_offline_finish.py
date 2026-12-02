@@ -84,3 +84,8 @@ class OfflineFinishReceiptTests(APITestCase):
         response = self.client.post(reverse("trip-locations", args=[self.trip.pk]), payload, format="json")
         self.assertEqual(response.status_code, 201)
         self.assertEqual(self.finish(captured_at=self.trip.started_at.isoformat()).status_code, 400)
+
+    def test_finish_response_contains_the_operation_receipt(self):
+        response = self.finish()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(str(response.data["finish_operation_id"]), self.operation)

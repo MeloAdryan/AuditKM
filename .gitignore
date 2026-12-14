@@ -6,3 +6,20 @@ __pycache__/
 media/
 .idea/
 local.properties
+
+# Arquivos gerados
+.gradle/
+.kotlin/
+**/build/
+node_modules/
+dist/
+*.apk
+*.aab
+
+# Configuração privada e assinatura
+.env.*
+!.env.example
+!.env.*.example
+keystore.properties
+*.jks
+*.keystore

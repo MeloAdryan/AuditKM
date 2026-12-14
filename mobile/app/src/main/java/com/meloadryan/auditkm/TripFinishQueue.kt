@@ -9,7 +9,28 @@ import java.util.UUID
 
 internal data class FinishReceipt(val confirmedAt: Instant?, val lastError: String)
 
+internal data class FinishReceiptDetails(
+    val trip: MobileTrip, val kilometers: Long, val capturedAt: Instant?,
+    val confirmedAt: Instant?, val localPhotoAvailable: Boolean, val lastError: String
+)
+
 internal object TripFinishQueue {
+    @Synchronized
+    fun details(context: Context, username: String, tripId: Int): FinishReceiptDetails? {
+        val value = read(context, username, tripId) ?: return null
+        val trip = value.getJSONObject("trip").toMobileTrip()
+        check(trip.id == tripId)
+        val confirmed = value.optString("state") == "CONFIRMED"
+        val photo = AtomicFile(File(directory(context, username), "$tripId.jpg"))
+        val available = if (confirmed) false else try { photo.openRead().use { it.channel.size() > 0 } }
+            catch (_: java.io.FileNotFoundException) { false }
+        fun time(field: String): Instant? = value.optString(field).takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        val confirmedAt = time("confirmed_at")
+        check(!confirmed || confirmedAt != null) { "Comprovante local incompleto. Atualize a situação antes de reenviar." }
+        return FinishReceiptDetails(trip, value.getLong("km"), time("captured_at"),
+            confirmedAt.takeIf { confirmed }, available, value.optString("last_error"))
+    }
+
     private fun hash(file: File): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         file.inputStream().use { stream ->

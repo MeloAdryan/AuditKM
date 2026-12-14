@@ -18,18 +18,17 @@ import java.io.OutputStream
 import java.util.UUID
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import android.content.pm.ApplicationInfo
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URI
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -140,8 +139,7 @@ private fun AuditKmMobile() {
                     error = ""
                     scope.launch {
                         try {
-                            val debug = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-                            check(debug) { "O endereço de teste está disponível na versão debug." }
+                            ApiEndpoint.validateConfiguration()
                             val loggedIn = withContext(Dispatchers.IO) {
                                 verifyDriverLogin(username, password).also {
                                     if (rememberMe) {
@@ -662,7 +660,7 @@ internal fun DriverSession.submitOdometer(
 
 
 @Composable
-private fun TrackingControls(session: DriverSession, tripId: Int) {
+internal fun TrackingControls(session: DriverSession, tripId: Int, compact: Boolean = false, details: Boolean = true) {
     val context = LocalContext.current
     val tracking = TripLocationService.state.value
     var error by remember { mutableStateOf("") }
@@ -717,11 +715,12 @@ private fun TrackingControls(session: DriverSession, tripId: Int) {
     }
     HorizontalDivider()
     Text("Coleta GPS", color = Navy, fontWeight = FontWeight.Bold)
-    TrackingStatusPanel(tripId, tracking)
+    if (details) TrackingStatusPanel(tripId, tracking)
 
     when {
         tracking.tripId == tripId -> {
-            LiveTripMap(tracking)
+            if (!compact) LiveTripMap(tracking)
+            if (details) {
             Text("Coleta ativa · ${tracking.count} pontos salvos no celular", color = DarkTeal)
             Text("Pontos confirmados pela API nesta coleta: ${tracking.confirmedCount}")
             if (tracking.syncError.isNotEmpty()) {
@@ -745,9 +744,10 @@ private fun TrackingControls(session: DriverSession, tripId: Int) {
                     .format(DateTimeFormatter.ofPattern("HH:mm:ss"))
                 Text("Último ponto: $localTime", color = SecondaryText)
             }
+            }
             OutlinedButton(onClick = {
                 context.stopService(Intent(context, TripLocationService::class.java))
-            }) { Text("Parar coleta", color = Navy) }
+            }) { Text("Pausar coleta", color = Navy) }
         }
         tracking.tripId != null -> Text("Há coleta ativa em outra viagem.")
         else -> {
@@ -798,7 +798,7 @@ private fun TrackingControls(session: DriverSession, tripId: Int) {
 
 
 @Composable
-private fun TripPointSync(
+internal fun TripPointSync(
     session: DriverSession,
     tripId: Int,
     onBusy: (Boolean) -> Unit
@@ -884,6 +884,12 @@ private fun DriverTripsScreen(
     session: DriverSession,
     onLogout: (String) -> Unit
 ) {
+    var tabName by rememberSaveable(session.username) { mutableStateOf(DriverTab.HOME.name) }
+    var navigationTouched by remember(session.username) { mutableStateOf(false) }
+    var homeActiveChecked by remember(session.username) { mutableStateOf(false) }
+    var tripLookupRevision by remember { mutableIntStateOf(0) }
+    var tripLookupLoading by remember { mutableStateOf(false) }
+    var knownActive by remember { mutableStateOf<MobileTrip?>(null) }
     var page by remember { mutableIntStateOf(1) }
     var revision by remember { mutableIntStateOf(0) }
     var result by remember { mutableStateOf<MobileTripPage?>(null) }
@@ -904,11 +910,13 @@ private fun DriverTripsScreen(
     LaunchedEffect(session.username) {
         try {
             val saved = withContext(Dispatchers.IO) { TripRecoveryStore.trips(applicationContext, session.username) }
-            if (selected == null && !accessDenied) {
+            if (selected == null && !accessDenied && !navigationTouched) {
                 val stored = saved.trips.firstOrNull { it.id == saved.selectedId }
                 val candidate = result?.trips?.firstOrNull { it.id == saved.selectedId } ?: stored
                 if (candidate != null && candidate.status in setOf("IN_PROGRESS", "FINISH_PENDING")) {
                     selected = withContext(Dispatchers.IO) { TripFinishQueue.overlay(applicationContext, session.username, candidate) }
+                    if (selected?.status == "IN_PROGRESS") { knownActive = selected; tabName = DriverTab.TRIP.name }
+                    else tabName = DriverTab.HISTORY.name
                 }
             }
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -960,9 +968,13 @@ private fun DriverTripsScreen(
             result = withContext(Dispatchers.IO) {
                 synchronized(session) {
                     val remote = session.loadTrips(applicationContext, page)
-                    remote.copy(trips = remote.trips.map { TripFinishQueue.overlay(applicationContext, session.username, it) })
+                    remote.copy(trips = ((if (page > 1) result?.trips.orEmpty() else emptyList()) + remote.trips).associateBy { it.id }
+                        .values.map { TripFinishQueue.overlay(applicationContext, session.username, it) })
                 }
             }
+            val active = result?.trips?.firstOrNull { it.status == "IN_PROGRESS" }
+            if (active != null) knownActive = active
+            else if ((page == 1 && result?.hasNext == false) || result?.trips?.any { it.id == knownActive?.id && it.status != "IN_PROGRESS" } == true) knownActive = null
             accessDenied = false
             recoveryNotice = ""
             error = ""
@@ -977,6 +989,7 @@ private fun DriverTripsScreen(
             if (accessDenied) {
                 selected = null
                 result = null
+                knownActive = null
                 recoveryNotice = "Entre novamente para confirmar o acesso. Os dados locais foram preservados."
             } else {
                 val cached = withContext(Dispatchers.IO) {
@@ -998,233 +1011,322 @@ private fun DriverTripsScreen(
     fun refresh(nextPage: Int) {
         loading = true
         error = ""
-        result = null
+        if (nextPage == 1) { result = null; homeActiveChecked = false; tripLookupRevision += 1 }
         page = nextPage
         revision += 1
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(PageBackground)
-            .safeDrawingPadding()
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text(
-            when (selected?.status) {
-                null -> "Minhas viagens"
-                "PLANNED" -> "Iniciar viagem"
-                "IN_PROGRESS" -> if (openingFinishForm) "Finalizar viagem" else "Viagem em andamento"
-                "COMPLETED" -> "Viagem concluída"
-                "FINISH_PENDING" -> "Finalização salva no celular"
-                else -> "Detalhes da viagem"
-            },
-            color = Navy,
-            fontSize = 27.sp,
-            fontWeight = FontWeight.Bold
-        )
-        Text(session.username, color = SecondaryText)
-        if (recoveryNotice.isNotBlank()) Text(recoveryNotice, color = SecondaryText)
-
-        val trip = selected
-        if (trip != null) {
-            OutlinedButton(
-                enabled = !savingOdometer && !syncingPoints,
-                onClick = {
-                    if (openingFinishForm) openingFinishForm = false else selected = null
-                },
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy)
-            ) { Text(if (openingFinishForm) "Voltar à viagem" else "Voltar às minhas viagens") }
-
-            OutlinedButton(enabled = !loading && !savingOdometer && !syncingPoints,
-                onClick = { refresh(page) }) { Text("Atualizar viagem") }
-            Column(
-                modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (trip.status == "PLANNED" || openingFinishForm) {
-                    key(trip.id, trip.status) {
-                        OdometerAction(
-                            session = session,
-                            trip = trip,
-                            onBusy = { savingOdometer = it },
-                            onSaved = { updatedTrip ->
-                                selected = updatedTrip
-                                openingFinishForm = false
-                                refresh(page)
+    fun logout() {
+        if (TripLocationService.state.value.tripId != null) {
+            error = "Abra a viagem em andamento e pare a coleta antes de sair."
+            return
+        }
+        signingOut = true
+        scope.launch {
+            var notice = ""
+            try {
+                withContext(Dispatchers.IO) {
+                    synchronized(session) {
+                        try {
+                            session.authenticatedRequest("/api/auth/logout/") {
+                                JSONObject().put("refresh", session.refreshToken)
                             }
-                        )
-                    }
-                } else {
-                    Text("Viagem #${trip.id}", fontWeight = FontWeight.Bold)
-                    Text(trip.statusLabel(), color = DarkTeal)
-                    TripRouteCard(trip)
-                    if (trip.status == "IN_PROGRESS") RecoveredTripPanel(session.username, trip.id)
-                    if (trip.status == "COMPLETED" || trip.status == "FINISH_PENDING") {
-                        val start = trip.startKm
-                        val end = trip.endKm
-                        if (start != null && end != null && end >= start) {
-                            Text(formatKilometers(end - start), color = Navy, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                            Text("Distância pelo hodômetro", color = SecondaryText)
+                        } finally {
+                            session.closed = true
+                            FinishSyncJobService.cancel(applicationContext)
+                            session.sessionStore?.clear()
                         }
-                    }
-                    Text("Hodômetro inicial: ${trip.startKm?.let { "$it km" } ?: "Não informado"}")
-                    Text("Hodômetro final: ${trip.endKm?.let { "$it km" } ?: "Não informado"}")
-                    if (trip.notes.isNotBlank()) Text("Observações: ${trip.notes}")
-                    if (trip.status in setOf("FINISH_PENDING", "COMPLETED")) FinishReceiptPanel(session.username, trip.id)
-                    if (trip.status == "FINISH_PENDING") {
-                        Text("A foto e a quilometragem estão salvas. A confirmação no servidor será feita quando houver conexão.", color = DarkTeal)
-                        var finishNotice by remember(trip.id) { mutableStateOf("") }
-                        OutlinedButton(enabled = !syncingPoints, onClick = {
-                            syncingPoints = true
-                            scope.launch {
-                                try {
-                                    selected = withContext(Dispatchers.IO) { TripFinishQueue.sendOne(applicationContext, session, trip.id) }
-                                    refresh(page)
-                                } catch (failure: Exception) {
-                                    finishNotice = failure.message ?: "Finalização continua pendente."
-                                } finally { syncingPoints = false }
-                            }
-                        }) { Text("Enviar finalização") }
-                        if (finishNotice.isNotBlank()) Text(finishNotice, color = SecondaryText)
-                    }
-                    if (trip.status == "IN_PROGRESS" && !savingOdometer && !syncingPoints) {
-                        TrackingControls(session, trip.id)
-                    }
-                    if (
-                        (trip.status == "IN_PROGRESS" || trip.status == "COMPLETED") &&
-                        TripLocationService.state.value.tripId == null &&
-                        !savingOdometer
-                    ) {
-                        key(trip.id) {
-                            TripPointSync(session, trip.id, onBusy = { syncingPoints = it })
-                        }
-                    }
-
-                    if (trip.status == "IN_PROGRESS") {
-                        Button(
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-                            enabled = !syncingPoints && !savingOdometer &&
-                                (TripLocationService.state.value.tripId == null ||
-                                    TripLocationService.state.value.tripId == trip.id),
-                            colors = ButtonDefaults.buttonColors(containerColor = Navy),
-                            onClick = {
-                                openingFinishForm = true
-                            }
-                        ) { Text("Finalizar viagem") }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice = "Sessão encerrada no app. O servidor não confirmou a saída."
             }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                OutlinedButton(
-                    enabled = !loading && !signingOut,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy),
-                    onClick = { refresh(page) }
-                ) { Text("Atualizar") }
+            onLogout(notice)
+        }
+    }
+    val currentTab = DriverTab.valueOf(tabName)
+    val inTaskFlow = selected?.status == "PLANNED" || openingFinishForm
+    val navigationBusy = signingOut || savingOdometer || syncingPoints
 
-                TextButton(
-                    enabled = !loading && !signingOut,
-                    onClick = {
-                        if (TripLocationService.state.value.tripId != null) {
-                            error = "Abra a viagem em andamento e pare a coleta antes de sair."
-                            return@TextButton
+    LaunchedEffect(session.username, tabName, tripLookupRevision) {
+        if (tabName != DriverTab.TRIP.name && (tabName != DriverTab.HOME.name || homeActiveChecked)) return@LaunchedEffect
+        tripLookupLoading = true
+        try {
+            val active = withContext(Dispatchers.IO) {
+                val trackedId = TripLocationService.state.value.tripId
+                if (trackedId != null) {
+                    TripFinishQueue.overlay(applicationContext, session.username,
+                        session.authenticatedRequest("/api/trips/$trackedId/").toMobileTrip())
+                } else {
+                    var number = 1
+                    var found: MobileTrip? = null
+                    while (true) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val rows = session.loadTrips(applicationContext, number)
+                        found = rows.trips.firstOrNull { it.status == "IN_PROGRESS" }?.let {
+                            TripFinishQueue.overlay(applicationContext, session.username, it)
                         }
-                        signingOut = true
-                        scope.launch {
-                            var notice = ""
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    synchronized(session) {
-                                        try {
-                                            session.authenticatedRequest("/api/auth/logout/") {
-                                                JSONObject().put("refresh", session.refreshToken)
-                                            }
-                                        } finally {
-                                            session.closed = true
-                                            FinishSyncJobService.cancel(applicationContext)
-                                            session.sessionStore?.clear()
+                        if (found != null || !rows.hasNext) break
+                        number += 1
+                    }
+                    found
+                }
+            }
+            knownActive = active?.takeIf { it.status == "IN_PROGRESS" }
+            if (tabName == DriverTab.TRIP.name) selected = active
+            homeActiveChecked = true
+            error = ""
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: Exception) {
+            if (failure is ApiFailure && failure.status in setOf(401, 403)) {
+                knownActive = null; selected = null
+                error = "Entre novamente para confirmar o acesso. Os dados locais foram preservados."
+            } else {
+                val cached = withContext(Dispatchers.IO) {
+                    runCatching { TripRecoveryStore.trips(applicationContext, session.username).trips }.getOrDefault(emptyList())
+                }
+                val fallback = knownActive ?: cached.firstOrNull { it.status == "IN_PROGRESS" }
+                val recoveredActive = withContext(Dispatchers.IO) { runCatching {
+                    fallback?.let { TripFinishQueue.overlay(applicationContext, session.username, it) }
+                }.getOrNull() }
+                if (tabName == DriverTab.TRIP.name) selected = recoveredActive
+                knownActive = recoveredActive?.takeIf { it.status == "IN_PROGRESS" }
+                error = "Não foi possível confirmar a viagem no servidor. Os dados exibidos podem estar desatualizados."
+            }
+            homeActiveChecked = true
+        } finally { tripLookupLoading = false }
+    }
+
+    androidx.activity.compose.BackHandler(enabled = !navigationBusy && (selected != null || currentTab != DriverTab.HOME)) {
+        when {
+            openingFinishForm -> openingFinishForm = false
+            selected?.status == "PLANNED" -> { selected = null; tabName = DriverTab.HOME.name }
+            selected != null && currentTab == DriverTab.HISTORY -> selected = null
+            else -> { selected = null; tabName = DriverTab.HOME.name }
+        }
+    }
+    DriverScaffold(currentTab, showNavigation = !inTaskFlow,
+        hasActiveTrip = knownActive != null || TripLocationService.state.value.tripId != null,
+        busy = navigationBusy, onNavigate = { destination ->
+            navigationTouched = true
+            openingFinishForm = false
+            selected = if (destination == DriverTab.TRIP) knownActive else null
+            tabName = destination.name
+            if (destination == DriverTab.TRIP) tripLookupRevision += 1
+        }, flowTitle = if (inTaskFlow) (if (openingFinishForm) "Finalizar viagem" else "Iniciar viagem") else null,
+        onFlowBack = { if (openingFinishForm) openingFinishForm = false else selected = null }
+    ) { scaffoldPadding ->
+        Column(Modifier.fillMaxSize().padding(scaffoldPadding).consumeWindowInsets(scaffoldPadding)) {
+            val homeVisible = currentTab == DriverTab.HOME && selected == null
+            if (!inTaskFlow && !homeVisible) DriverNavigationHeader(
+                title = when {
+                    selected?.status == "FINISH_PENDING" -> "Finalização salva no celular"
+                    selected?.status == "COMPLETED" -> "Viagem concluída"
+                    selected != null -> "Viagem em andamento"
+                    else -> currentTab.label
+                }, username = session.username)
+            Column(Modifier.weight(1f).padding(horizontal = if (homeVisible) 0.dp else 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (recoveryNotice.isNotBlank() && !homeVisible) Text(recoveryNotice, color = SecondaryText)
+                if (error.isNotBlank() && !homeVisible) Text(error, color = MaterialTheme.colorScheme.error)
+                if (homeVisible) {
+                    DriverHomeScreen(session = session, trips = result?.trips.orEmpty(), activeTrip = knownActive,
+                        loading = loading || tripLookupLoading, busy = navigationBusy || tripLookupLoading,
+                        hasMore = result?.hasNext == true, onRefresh = { refresh(1) }, onMore = { refresh(page + 1) },
+                        onOpenTrip = { entry ->
+                            navigationTouched = true
+                            selected = entry
+                            tabName = when (entry.status) {
+                                "IN_PROGRESS" -> { knownActive = entry; tripLookupRevision += 1; DriverTab.TRIP.name }
+                                "PLANNED" -> DriverTab.HOME.name
+                                else -> DriverTab.HISTORY.name
+                            }
+                        }, onHistory = { selected = null; tabName = DriverTab.HISTORY.name },
+                        onRemoteTripChanged = { updated ->
+                            if (updated.id == knownActive?.id && updated.status != "IN_PROGRESS") knownActive = null
+                            result = result?.let { current -> current.copy(trips = current.trips.map { if (it.id == updated.id) updated else it }) }
+                        }, screenNotice = recoveryNotice, screenError = error, modifier = Modifier.weight(1f))
+                } else if (currentTab == DriverTab.ACCOUNT && !inTaskFlow) {
+                    DriverAccountScreen(session, result?.trips.orEmpty(), navigationBusy, ::logout, Modifier.weight(1f))
+                } else {
+                    val trip = selected
+                    if (trip != null) {
+                        if (!inTaskFlow) OutlinedButton(
+                            enabled = !savingOdometer && !syncingPoints,
+                            onClick = {
+                                if (openingFinishForm) openingFinishForm = false else { selected = null; if (currentTab == DriverTab.TRIP) tabName = DriverTab.HOME.name }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Navy)
+                        ) { Text(if (openingFinishForm) "Voltar à viagem" else if (currentTab == DriverTab.HISTORY) "Voltar ao histórico" else "Voltar ao início") }
+
+                        if (!inTaskFlow) OutlinedButton(enabled = !loading && !savingOdometer && !syncingPoints,
+                            onClick = { refresh(page) }) { Text("Atualizar viagem") }
+                        if (trip.status == "PLANNED") {
+                            key(trip.id) {
+                                DriverStartTripScreen(session, trip, onBusy = { savingOdometer = it }, onSaved = { updatedTrip ->
+                                    selected = updatedTrip
+                                    knownActive = updatedTrip.takeIf { it.status == "IN_PROGRESS" }
+                                    tabName = DriverTab.TRIP.name
+                                    openingFinishForm = false
+                                    refresh(1)
+                                })
+                            }
+                        } else if (openingFinishForm) {
+                            key(trip.id) {
+                                DriverFinishTripScreen(session, trip, onBusy = { savingOdometer = it }, onSaved = { updatedTrip ->
+                                    selected = updatedTrip
+                                    knownActive = null
+                                    tabName = DriverTab.HISTORY.name
+                                    openingFinishForm = false
+                                    refresh(1)
+                                }, modifier = Modifier.weight(1f))
+                            }
+                        } else if (trip.status in setOf("COMPLETED", "FINISH_PENDING")) {
+                            DriverFinishReceiptScreen(session, trip, onBusy = { syncingPoints = it },
+                                onTripChanged = { updated ->
+                                    if (selected?.id == updated.id && selected != updated) {
+                                        selected = updated
+                                        if (knownActive?.id == updated.id) knownActive = null
+                                    }
+                                }, onBack = { selected = null; tabName = DriverTab.HOME.name; refresh(1) },
+                                modifier = Modifier.weight(1f))
+                        } else if (trip.status == "IN_PROGRESS" && !openingFinishForm) {
+                            DriverActiveTripScreen(session, trip, savingOdometer || syncingPoints,
+                                onBusy = { syncingPoints = it }, onFinish = { openingFinishForm = true },
+                                modifier = Modifier.weight(1f))
+                        } else Column(
+                            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (openingFinishForm) {
+                                key(trip.id, trip.status) {
+                                    OdometerAction(
+                                        session = session,
+                                        trip = trip,
+                                        onBusy = { savingOdometer = it },
+                                        onSaved = { updatedTrip ->
+                                            selected = updatedTrip
+                                            knownActive = updatedTrip.takeIf { it.status == "IN_PROGRESS" }
+                                            tabName = if (updatedTrip.status == "IN_PROGRESS") DriverTab.TRIP.name else DriverTab.HISTORY.name
+                                            openingFinishForm = false
+                                            refresh(1)
                                         }
+                                    )
+                                }
+                            } else {
+                                Text("Viagem #${trip.id}", fontWeight = FontWeight.Bold)
+                                Text(trip.statusLabel(), color = DarkTeal)
+                                TripRouteCard(trip)
+                                if (trip.status == "IN_PROGRESS") RecoveredTripPanel(session.username, trip.id)
+                                if (trip.status == "COMPLETED" || trip.status == "FINISH_PENDING") {
+                                    val start = trip.startKm
+                                    val end = trip.endKm
+                                    if (start != null && end != null && end >= start) {
+                                        Text(formatKilometers(end - start), color = Navy, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+                                        Text("Distância pelo hodômetro", color = SecondaryText)
                                     }
                                 }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                notice = "Sessão encerrada no app. O servidor não confirmou a saída."
-                            }
-                            onLogout(notice)
-                        }
-                    }
-                ) { Text(if (signingOut) "Saindo…" else "Sair") }
-            }
-
-            if (loading) CircularProgressIndicator()
-            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-            if (result?.trips?.isEmpty() == true) Text("Nenhuma viagem nesta página.")
-
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                val groups = result?.trips.orEmpty().groupBy { it.status }
-                val statuses = listOf("IN_PROGRESS", "FINISH_PENDING", "PLANNED", "COMPLETED")
-                (statuses + groups.keys.filterNot { it in statuses }).forEach { status ->
-                    val trips = groups[status].orEmpty()
-                    if (trips.isNotEmpty()) {
-                        item(key = "status-$status") {
-                            Text(
-                                text = trips.first().statusLabel(),
-                                color = Navy,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        items(trips, key = { it.id }) { trip ->
-                            val active = status == "IN_PROGRESS"
-                            Card(
-                                onClick = { selected = trip },
-                                enabled = !signingOut,
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (active) Navy else Color.White,
-                                    contentColor = if (active) Color.White else MainText
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text("Viagem #${trip.id}", color = if (active) Teal else DarkTeal)
-                                    Text("${trip.origin} → ${trip.destination}", fontWeight = FontWeight.Bold)
-                                    Text(trip.plate, color = if (active) Color.White else SecondaryText)
-                                    if (active) Text("Continuar viagem", fontWeight = FontWeight.SemiBold)
-                                    if (status == "PLANNED") Text("Iniciar viagem", fontWeight = FontWeight.SemiBold)
+                                Text("Hodômetro inicial: ${trip.startKm?.let { "$it km" } ?: "Não informado"}")
+                                Text("Hodômetro final: ${trip.endKm?.let { "$it km" } ?: "Não informado"}")
+                                if (trip.notes.isNotBlank()) Text("Observações: ${trip.notes}")
+                                if (trip.status in setOf("FINISH_PENDING", "COMPLETED")) FinishReceiptPanel(session.username, trip.id)
+                                if (trip.status == "FINISH_PENDING") {
+                                    Text("A foto e a quilometragem estão salvas. A confirmação no servidor será feita quando houver conexão.", color = DarkTeal)
+                                    var finishNotice by remember(trip.id) { mutableStateOf("") }
+                                    OutlinedButton(enabled = !syncingPoints, onClick = {
+                                        syncingPoints = true
+                                        scope.launch {
+                                            try {
+                                                selected = withContext(Dispatchers.IO) { TripFinishQueue.sendOne(applicationContext, session, trip.id) }
+                                                refresh(page)
+                                            } catch (failure: Exception) {
+                                                finishNotice = failure.message ?: "Finalização continua pendente."
+                                            } finally { syncingPoints = false }
+                                        }
+                                    }) { Text("Enviar finalização") }
+                                    if (finishNotice.isNotBlank()) Text(finishNotice, color = SecondaryText)
                                 }
+                                if (trip.status == "IN_PROGRESS" && !savingOdometer && !syncingPoints) {
+                                    TrackingControls(session, trip.id)
+                                }
+                                if (
+                                    (trip.status == "IN_PROGRESS" || trip.status == "COMPLETED") &&
+                                    TripLocationService.state.value.tripId == null &&
+                                    !savingOdometer
+                                ) {
+                                    key(trip.id) {
+                                        TripPointSync(session, trip.id, onBusy = { syncingPoints = it })
+                                    }
+                                }
+
+                                if (trip.status == "IN_PROGRESS") {
+                                    Button(
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                                        enabled = !syncingPoints && !savingOdometer &&
+                                            (TripLocationService.state.value.tripId == null ||
+                                                TripLocationService.state.value.tripId == trip.id),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Navy),
+                                        onClick = {
+                                            openingFinishForm = true
+                                        }
+                                    ) { Text("Finalizar viagem") }
+                                }
+                            }
+                        }
+
+                    }
+                    else if (currentTab == DriverTab.HISTORY) {
+                        DriverHistoryScreen(session, navigationBusy, onOpen = { entry ->
+                            navigationTouched = true
+                            selected = entry
+                        }, modifier = Modifier.weight(1f))
+                    }
+                    else if (currentTab == DriverTab.TRIP) {
+                        DriverEmptyTripScreen(loading = tripLookupLoading, busy = navigationBusy,
+                            onRefresh = { tripLookupRevision += 1 },
+                            onHome = { tabName = DriverTab.HOME.name }, modifier = Modifier.weight(1f))
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            TextButton(enabled = !loading && !signingOut, onClick = { refresh(1) }) { Text("Atualizar") }
+                            if (loading) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                        }
+                        val shown = result?.trips.orEmpty().filter {
+                            if (currentTab == DriverTab.HISTORY) it.status in setOf("COMPLETED", "FINISH_PENDING", "CANCELLED")
+                            else it.status in setOf("IN_PROGRESS", "PLANNED")
+                        }
+                        if (!loading && shown.isEmpty()) Text(if (currentTab == DriverTab.HISTORY)
+                            "Nenhuma viagem concluída nos registros carregados." else "Nenhuma viagem ativa ou planejada nos registros carregados.")
+                        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(14.dp), contentPadding = PaddingValues(bottom = 20.dp)) {
+                            items(shown, key = { it.id }) { entry ->
+                                val active = entry.status == "IN_PROGRESS"
+                                Card(onClick = {
+                                    navigationTouched = true
+                                    selected = entry
+                                    if (active) { knownActive = entry; tabName = DriverTab.TRIP.name }
+                                }, enabled = !navigationBusy, modifier = Modifier.fillMaxWidth(),
+                                    colors = CardDefaults.cardColors(containerColor = if (active) DriverNavy else Color.White,
+                                        contentColor = if (active) Color.White else DriverNavy)) {
+                                    Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Text(entry.statusLabel(), fontWeight = FontWeight.SemiBold)
+                                        Text("${entry.origin} → ${entry.destination}", fontWeight = FontWeight.Bold)
+                                        Text("Veículo ${entry.plate}")
+                                        Text(when (entry.status) {
+                                            "IN_PROGRESS" -> "Continuar viagem"
+                                            "PLANNED" -> "Iniciar viagem"
+                                            "FINISH_PENDING" -> "Conferir envio da finalização"
+                                            else -> "Ver detalhes"
+                                        })
+                                    }
+                                }
+                            }
+                            if (result?.hasNext == true) item {
+                                OutlinedButton(enabled = !loading && !signingOut,
+                                    onClick = { refresh(page + 1) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Carregar mais") }
                             }
                         }
                     }
                 }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(
-                    enabled = page > 1 && !loading && !signingOut,
-                    onClick = { refresh(page - 1) }
-                ) { Text("Anterior") }
-
-                Text("Página $page")
-
-                TextButton(
-                    enabled = result?.hasNext == true && !loading && !signingOut,
-                    onClick = { refresh(page + 1) }
-                ) { Text("Próxima") }
             }
         }
     }
@@ -1259,9 +1361,7 @@ private fun requestJson(
     writeBody: ((OutputStream) -> Unit)? = null,
     httpMethod: String? = null
 ): JSONObject {
-    val connection = URI("http://127.0.0.1:8000$path")
-        .toURL()
-        .openConnection() as HttpURLConnection
+    val connection = ApiEndpoint.openConnection(path)
 
     try {
         connection.connectTimeout = 10000
@@ -1321,7 +1421,7 @@ private fun requestJson(
         }
     } catch (failure: IOException) {
         throw IllegalStateException(
-            "Não foi possível conectar à API. Confira o Django e o adb reverse.",
+            ApiEndpoint.connectionError,
             failure
         )
     } finally {

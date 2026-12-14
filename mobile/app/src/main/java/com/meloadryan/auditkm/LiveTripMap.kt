@@ -11,9 +11,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
 
-/** Visualiza a posição salva pelo serviço existente. Não inicia outra coleta. */
+
 @Composable
-internal fun LiveTripMap(tracking: TrackingState, isLive: Boolean = true) {
+internal fun LiveTripMap(tracking: TrackingState, isLive: Boolean = true, expanded: Boolean = false) {
     val latitude = tracking.latitude
     val longitude = tracking.longitude
     val valid = latitude != null && longitude != null && latitude.isFinite() &&
@@ -23,7 +23,7 @@ internal fun LiveTripMap(tracking: TrackingState, isLive: Boolean = true) {
         .put("accuracy", tracking.accuracyMeters?.takeIf { it.isFinite() && it >= 0f } ?: JSONObject.NULL)
         .put("time", tracking.lastRecordedAt?.toEpochMilli() ?: JSONObject.NULL).toString() else "null"
     AndroidView(
-        modifier = Modifier.fillMaxWidth().height(300.dp),
+        modifier = Modifier.fillMaxWidth().height(if (expanded) 360.dp else 300.dp),
         factory = { context ->
             WebView(context).apply {
                 settings.javaScriptEnabled = true

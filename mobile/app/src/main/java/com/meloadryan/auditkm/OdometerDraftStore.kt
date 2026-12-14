@@ -10,7 +10,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
 
-internal data class OdometerDraft(val kilometers: String, val vehicleId: Int?, val photo: File?, val savedAt: Instant)
+internal data class OdometerDraft(val kilometers: String, val vehicleId: Int?, val photo: File?, val savedAt: Instant, val photoVehicleId: Int? = null)
 
 internal object OdometerDraftStore {
     private fun folder(context: Context, username: String): File {
@@ -60,7 +60,8 @@ internal object OdometerDraftStore {
     fun load(context: Context, username: String, tripId: Int, starting: Boolean): OdometerDraft? {
         val value = read(context, username, tripId, starting) ?: return null
         return OdometerDraft(value.optString("kilometers"), value.optInt("vehicle_id").takeIf { it > 0 },
-            photo(context, username, tripId, starting, value), Instant.parse(value.getString("saved_at")))
+            photo(context, username, tripId, starting, value), Instant.parse(value.getString("saved_at")),
+            value.optInt("photo_vehicle_id").takeIf { it > 0 })
     }
     @Synchronized
     fun update(context: Context, username: String, tripId: Int, starting: Boolean, km: String, vehicle: Int?) {
@@ -86,6 +87,7 @@ internal object OdometerDraftStore {
         // Nome imutavel: uma interrupcao nao troca a imagem de um rascunho anterior.
         val value = data(username, tripId, starting, km, vehicle, old?.let { JSONObject(it.toString()) })
             .put("photo_name", target.name)
+            .put("photo_vehicle_id", vehicle ?: JSONObject.NULL)
         save(context, username, tripId, starting, value)
         photo(context, username, tripId, starting, old)?.takeIf { it != target }?.delete()
         return target

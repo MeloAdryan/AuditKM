@@ -24,7 +24,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
-import java.net.URI
 import java.time.Duration
 import java.time.Instant
 
@@ -62,7 +61,7 @@ internal fun AdminPhoto(session: DriverSession, tripId: Int, version: Int, stage
 
 private fun DriverSession.adminPhoto(path: String): Bitmap? {
     fun read(): ByteArray {
-        val connection = URI("http://127.0.0.1:8000$path").toURL().openConnection() as HttpURLConnection
+        val connection = ApiEndpoint.openConnection(path)
         try {
             connection.connectTimeout = 15_000
             connection.readTimeout = 30_000
